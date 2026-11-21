@@ -4,6 +4,7 @@
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-sched.h"
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -3990,6 +3991,9 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // chunked prefill: while slots are generating, cap the prompt tokens added this step
+        const int32_t n_batch_prompt = prompt_token_limit(n_batch, batch.size(), params_base.n_prefill_budget);
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -3998,7 +4002,9 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                // decision outputs are read from one batch, so they keep the full n_batch
+                const int32_t n_limit = slot.is_processing() && slot.task->type == SERVER_TASK_TYPE_DECISION ? n_batch : n_batch_prompt;
+                if (!add_ok || batch.size() >= n_limit) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4485,7 +4491,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
