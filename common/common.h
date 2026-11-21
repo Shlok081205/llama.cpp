@@ -472,6 +472,7 @@ struct common_params {
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_prefill_budget      =     0; // max prompt tokens per step while other slots generate (0 = n_batch)
+    int32_t n_prefix_share        =     0; // min extra tokens to copy a prompt prefix from another slot (0 = off)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode

@@ -1908,6 +1908,49 @@ private:
         return ret;
     }
 
+    // prefix sharing: take the longest computed prefix of `input` held by another slot, if it beats
+    // the slot's own reusable prefix by at least --prefix-share tokens. Returns the new n_past.
+    // With --kv-unified the copy only updates cell metadata, so the shared cells are stored once.
+    int share_prefix_from_other_slot(server_slot & slot, const server_tokens & input, int n_past) {
+        const int min_gain = params_base.n_prefix_share;
+        if (min_gain <= 0 || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || n_swa > 0 ||
+            input.has_mtmd || slot.prompt.tokens.has_mtmd) {
+            return n_past;
+        }
+
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        server_slot * donor = nullptr;
+        int best = n_past + min_gain - 1;
+
+        for (server_slot & other : slots) {
+            if (other.id == slot.id || other.prompt.tokens.empty() || other.prompt.tokens.has_mtmd) {
+                continue;
+            }
+            // only positions already in the KV cache count: tokens queued in this batch are not computed yet
+            const int n_kv  = llama_memory_seq_pos_max(mem_tgt, other.id) + 1;
+            const int n_lcp = std::min<int>(other.prompt.tokens.get_common_prefix(input), n_kv);
+            if (n_lcp > best) {
+                best  = n_lcp;
+                donor = &other;
+            }
+        }
+
+        if (donor == nullptr) {
+            return n_past;
+        }
+
+        slot.mem.seq_rm(slot.id, -1, -1);
+        slot.mem.seq_cp(donor->id, slot.id, -1, -1); // full copy: cross-stream copies must be full
+        slot.mem.seq_rm(slot.id, best, -1);
+
+        slot.prompt = donor->prompt.clone();
+        slot.prompt.checkpoints.clear();
+        slot.prompt.tokens.keep_first(best);
+
+        SLT_INF(slot, "shared %d prompt tokens from slot %d (own reusable prefix: %d)\n", best, donor->id, n_past);
+        return best;
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -4128,6 +4171,9 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                // another slot may already hold a longer prefix (shared system prompt, forked agent session)
+                                n_past = share_prefix_from_other_slot(slot, input_tokens, n_past);
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {

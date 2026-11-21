@@ -3664,6 +3664,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BUDGET"));
     add_opt(common_arg(
+        {"--prefix-share"}, "N",
+        "reuse a prompt prefix computed by another slot when it is at least N tokens longer than the slot's own (e.g. a shared system prompt); with --kv-unified the shared cells are stored once (default: 0 = disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefix-share must be >= 0");
+            }
+            params.n_prefix_share = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFIX_SHARE"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {
