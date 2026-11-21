@@ -99,6 +99,9 @@ struct task_params {
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 
+    // FFN blocks this request allows skipping; a layer is skipped only if every active request allows it
+    std::vector<int32_t> skip_ffn_layers;
+
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 

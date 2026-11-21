@@ -83,6 +83,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             ctx.params.response_fields = json_value(data, "response_fields", std::vector<std::string>());
         }));
 
+    add((new field_json("skip_ffn_layers"))
+        ->set_desc("Layers whose FFN block may be skipped for this request (attention still runs). A layer is skipped only while every active request allows it. Default: none")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.skip_ffn_layers = json_value(data, "skip_ffn_layers", std::vector<int32_t>());
+        }));
+
 
     //
     // Sampling params

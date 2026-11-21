@@ -18,6 +18,17 @@ int main() {
     expect(prompt_token_limit(2048, 3, 256), 259, "3 decode tokens + 256 prompt tokens");
     expect(prompt_token_limit(200, 3, 256), 200, "never above n_batch");
     expect(prompt_token_limit(2048, 4, -1), 2048, "negative budget treated as disabled");
+    using V = std::vector<int32_t>;
+    auto skip = [](std::vector<V> ls) {
+        std::vector<const V *> ptrs;
+        for (auto & l : ls) ptrs.push_back(&l);
+        return common_skip_layers(ptrs);
+    };
+    expect((int32_t) skip({}).size(), 0, "no active requests -> no skipping");
+    expect((int32_t) skip({{16, 5, 5}}).size(), 2, "single request: sorted, deduplicated");
+    expect(skip({{5, 13, 16}, {16, 5}})[1], 16, "intersection keeps common layers");
+    expect((int32_t) skip({{5, 13, 16}, {16, 5}}).size(), 2, "intersection size");
+    expect((int32_t) skip({{5, 16}, {}}).size(), 0, "a request without skipping disables it");
     std::printf(fails ? "%d FAILED\n" : "OK\n", fails);
     return fails ? EXIT_FAILURE : EXIT_SUCCESS;
 }

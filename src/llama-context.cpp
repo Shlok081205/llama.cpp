@@ -1694,6 +1694,19 @@ void llama_context::set_causal_attn(bool value) {
     cparams.causal_attn = value;
 }
 
+void llama_context::set_layer_skip_ffn(const int32_t * layers, int32_t n_layers) {
+    // like causal_attn, the mask is part of the graph reuse key, so a change only rebuilds the graph
+    uint64_t mask[2] = {0, 0};
+    for (int32_t i = 0; i < n_layers; ++i) {
+        const int32_t il = layers[i];
+        if (il >= 0 && il < 128) {
+            mask[il / 64] |= uint64_t(1) << (il % 64);
+        }
+    }
+    cparams.skip_ffn_mask[0] = mask[0];
+    cparams.skip_ffn_mask[1] = mask[1];
+}
+
 bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
@@ -4672,6 +4685,10 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+void llama_set_layer_skip_ffn(llama_context * ctx, const int32_t * layers, int32_t n_layers) {
+    ctx->set_layer_skip_ffn(layers, n_layers);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {

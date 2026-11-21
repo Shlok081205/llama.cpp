@@ -4731,9 +4731,28 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
+    // FFN layer skipping: skip only the layers every processing slot allows
+    void apply_layer_skip() {
+        std::vector<const std::vector<int32_t> *> lists;
+        for (const server_slot & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                lists.push_back(&slot.task->params.skip_ffn_layers);
+            }
+        }
+        const auto skip = common_skip_layers(lists);
+        if (skip != skip_ffn_active) {
+            llama_set_layer_skip_ffn(ctx_tgt, skip.data(), (int32_t) skip.size());
+            SRV_DBG("FFN layer skip set to %zu layers\n", skip.size());
+            skip_ffn_active = skip;
+        }
+    }
+
+    std::vector<int32_t> skip_ffn_active;
+
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
+        apply_layer_skip();
         metrics_pre_decode();
 
         if (batch.size() == 0) {

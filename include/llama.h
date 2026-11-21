@@ -1093,6 +1093,10 @@ extern "C" {
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
 
+    // Skip the FFN block of the given layers in the next decodes (attention and the KV cache still run).
+    // Pass n_layers = 0 to run all layers. Layers >= 128 are ignored. Supported by qwen2 and qwen3.
+    LLAMA_API void llama_set_layer_skip_ffn(struct llama_context * ctx, const int32_t * layers, int32_t n_layers);
+
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 

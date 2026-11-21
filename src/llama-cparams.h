@@ -36,6 +36,14 @@ struct llama_cparams {
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
+
+    // layers whose FFN block is skipped (attention and the KV cache are unaffected), bit il of word il/64
+    uint64_t skip_ffn_mask[2] = {0, 0};
+
+    bool skip_ffn(int il) const {
+        return il >= 0 && il < 128 && ((skip_ffn_mask[il / 64] >> (il % 64)) & 1);
+    }
+
     bool offload_kqv;
     bool flash_attn;
     bool auto_fa;
