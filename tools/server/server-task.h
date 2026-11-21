@@ -101,6 +101,7 @@ struct task_params {
 
     // FFN blocks this request allows skipping; a layer is skipped only if every active request allows it
     std::vector<int32_t> skip_ffn_layers;
+    std::vector<int32_t> skip_attn_layers; // attention sublayers (K/V still written)
 
     bool timings_per_token   = false;
     bool post_sampling_probs = false;

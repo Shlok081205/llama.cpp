@@ -4731,23 +4731,31 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    // FFN layer skipping: skip only the layers every processing slot allows
+    // sublayer skipping: skip only the FFN / attention sublayers every processing slot allows
     void apply_layer_skip() {
-        std::vector<const std::vector<int32_t> *> lists;
+        std::vector<const std::vector<int32_t> *> ffn, attn;
         for (const server_slot & slot : slots) {
             if (slot.is_processing() && slot.task) {
-                lists.push_back(&slot.task->params.skip_ffn_layers);
+                ffn.push_back(&slot.task->params.skip_ffn_layers);
+                attn.push_back(&slot.task->params.skip_attn_layers);
             }
         }
-        const auto skip = common_skip_layers(lists);
-        if (skip != skip_ffn_active) {
-            llama_set_layer_skip_ffn(ctx_tgt, skip.data(), (int32_t) skip.size());
-            SRV_DBG("FFN layer skip set to %zu layers\n", skip.size());
-            skip_ffn_active = skip;
+        const auto skip_ffn = common_skip_layers(ffn);
+        if (skip_ffn != skip_ffn_active) {
+            llama_set_layer_skip_ffn(ctx_tgt, skip_ffn.data(), (int32_t) skip_ffn.size());
+            SRV_DBG("FFN skip set to %zu layers\n", skip_ffn.size());
+            skip_ffn_active = skip_ffn;
+        }
+        const auto skip_attn = common_skip_layers(attn);
+        if (skip_attn != skip_attn_active) {
+            llama_set_layer_skip_attn(ctx_tgt, skip_attn.data(), (int32_t) skip_attn.size());
+            SRV_DBG("attention skip set to %zu layers\n", skip_attn.size());
+            skip_attn_active = skip_attn;
         }
     }
 
     std::vector<int32_t> skip_ffn_active;
+    std::vector<int32_t> skip_attn_active;
 
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);

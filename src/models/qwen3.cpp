@@ -93,6 +93,16 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                 LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
+        if (cparams.skip_attn(il)) {
+            // attention skipped: still write K/V so later tokens see a complete cache; Q is unused and
+            // pruned from the graph, and the residual passes through
+            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur, n_embd_head, n_head, n_head_kv, il);
+            GGML_UNUSED(Qcur);
+            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+            Kcur = build_rope(Kcur, inp_pos, il);
+            build_attn_kv_only(inp_attn, Kcur, Vcur, il);
+            cur = nullptr;
+        } else
         // self-attention
         {
             // compute Q and K and RoPE them
@@ -118,10 +128,12 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+            if (cur) {
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+            }
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        ggml_tensor * ffn_inp = cur ? ggml_add(ctx0, cur, inpSA) : inpSA;
         cb(ffn_inp, "ffn_inp", il);
 
         if (cparams.skip_ffn(il)) {

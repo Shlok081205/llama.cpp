@@ -3370,6 +3370,33 @@ static ggml_tensor * build_attn_scale_kv_output(
     return cur;
 }
 
+void llm_graph_context::build_attn_kv_only(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+            int       il) const {
+    GGML_ASSERT(!cparams.training);
+
+    // same transforms as build_attn() applies before writing K/V
+    if (inp->self_k_rot[il]) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+    if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+        k_cur = ggml_div(ctx0, k_cur, scale);
+    }
+    if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+        v_cur = ggml_div(ctx0, v_cur, scale);
+    }
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,

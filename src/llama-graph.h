@@ -908,6 +908,8 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.skip_ffn_mask[0]        == other.cparams.skip_ffn_mask[0]        &&
             cparams.skip_ffn_mask[1]        == other.cparams.skip_ffn_mask[1]        &&
+            cparams.skip_attn_mask[0]       == other.cparams.skip_attn_mask[0]       &&
+            cparams.skip_attn_mask[1]       == other.cparams.skip_attn_mask[1]       &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1337,6 +1339,13 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
+                    int   il) const;
+
+    // skipped attention sublayer: only store K/V in the cache so later tokens can still attend to it
+    void build_attn_kv_only(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
                     int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
