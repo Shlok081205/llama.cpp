@@ -99,6 +99,15 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_MOSAIC_Q2_G64 (QK_MOSAIC_Q2_G64 / 32)
+#define QR_MOSAIC_Q2_G64 1
+
+#define QI_MOSAIC_Q2_G128 (QK_MOSAIC_Q2_G128 / 32)
+#define QR_MOSAIC_Q2_G128 1
+
+#define QI_MOSAIC_Q3_A128 (QK_MOSAIC_Q3_A128 / 32)
+#define QR_MOSAIC_Q3_A128 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -190,6 +199,33 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+#define QK_MOSAIC_Q2_G64 64
+typedef struct {
+    ggml_half d;                      // scale
+    uint8_t qs[QK_MOSAIC_Q2_G64 / 4]; // 2-bit Gaussian codes (4 per byte, LSB-first)
+} block_mosaic_q2_g64;
+static_assert(sizeof(block_mosaic_q2_g64) == sizeof(ggml_half) + QK_MOSAIC_Q2_G64 / 4, "wrong mosaic_q2_g64 block size/padding");
+
+#define QK_MOSAIC_Q2_G128 128
+typedef struct {
+    ggml_half d;                       // scale
+    uint8_t qs[QK_MOSAIC_Q2_G128 / 4]; // 2-bit Gaussian codes (4 per byte, LSB-first)
+} block_mosaic_q2_g128;
+static_assert(sizeof(block_mosaic_q2_g128) == sizeof(ggml_half) + QK_MOSAIC_Q2_G128 / 4, "wrong mosaic_q2_g128 block size/padding");
+
+#define QK_MOSAIC_Q3_A128 128
+typedef struct {
+    GGML_EXTENSION union {
+        struct {
+            ggml_half d; // scale
+            ggml_half m; // offset
+        } GGML_COMMON_AGGR_S;
+        ggml_half2 dm;
+    } GGML_COMMON_AGGR_U;
+    uint8_t qs[(QK_MOSAIC_Q3_A128 * 3) / 8]; // 3-bit asymmetric codes (48 bytes = 128 x 3 bits)
+} block_mosaic_q3_a128;
+static_assert(sizeof(block_mosaic_q3_a128) == sizeof(ggml_half2) + (QK_MOSAIC_Q3_A128 * 3) / 8, "wrong mosaic_q3_a128 block size/padding");
 
 #define QK4_0 32
 typedef struct {

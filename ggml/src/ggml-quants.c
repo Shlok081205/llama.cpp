@@ -2499,6 +2499,65 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+static inline void dequantize_mosaic_q2_block(float d, const uint8_t * GGML_RESTRICT qs, float * GGML_RESTRICT y, int n_bytes) {
+    static const float gauss4[4] = {-1.5104176f, -0.4527800f, +0.4527800f, +1.5104176f};
+    for (int j = 0; j < n_bytes; ++j) {
+        const uint8_t b = qs[j];
+        y[j * 4 + 0] = d * gauss4[(b >> 0) & 0x03];
+        y[j * 4 + 1] = d * gauss4[(b >> 2) & 0x03];
+        y[j * 4 + 2] = d * gauss4[(b >> 4) & 0x03];
+        y[j * 4 + 3] = d * gauss4[(b >> 6) & 0x03];
+    }
+}
+
+void dequantize_row_mosaic_q2_g64(const block_mosaic_q2_g64 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_Q2_G64 == 0);
+    const int64_t nb = k / QK_MOSAIC_Q2_G64;
+    for (int64_t i = 0; i < nb; ++i) {
+        dequantize_mosaic_q2_block(GGML_FP16_TO_FP32(x[i].d), x[i].qs, y + i * QK_MOSAIC_Q2_G64, QK_MOSAIC_Q2_G64 / 4);
+    }
+}
+
+void dequantize_row_mosaic_q2_g128(const block_mosaic_q2_g128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_Q2_G128 == 0);
+    const int64_t nb = k / QK_MOSAIC_Q2_G128;
+    for (int64_t i = 0; i < nb; ++i) {
+        dequantize_mosaic_q2_block(GGML_FP16_TO_FP32(x[i].d), x[i].qs, y + i * QK_MOSAIC_Q2_G128, QK_MOSAIC_Q2_G128 / 4);
+    }
+}
+
+void dequantize_row_mosaic_q3_a128(const block_mosaic_q3_a128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_Q3_A128 == 0);
+    const int64_t nb = k / QK_MOSAIC_Q3_A128;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float m = GGML_FP16_TO_FP32(x[i].m);
+        for (int t = 0; t < QK_MOSAIC_Q3_A128 / 8; ++t) {
+            const uint32_t b0 = x[i].qs[t * 3 + 0];
+            const uint32_t b1 = x[i].qs[t * 3 + 1];
+            const uint32_t b2 = x[i].qs[t * 3 + 2];
+            const int c0 = (int) (b0 & 0x07u) - 4;
+            const int c1 = (int) ((b0 >> 3) & 0x07u) - 4;
+            const int c2 = (int) (((b0 >> 6) & 0x03u) | ((b1 & 0x01u) << 2)) - 4;
+            const int c3 = (int) ((b1 >> 1) & 0x07u) - 4;
+            const int c4 = (int) ((b1 >> 4) & 0x07u) - 4;
+            const int c5 = (int) (((b1 >> 7) & 0x01u) | ((b2 & 0x03u) << 1)) - 4;
+            const int c6 = (int) ((b2 >> 2) & 0x07u) - 4;
+            const int c7 = (int) ((b2 >> 5) & 0x07u) - 4;
+            y[t * 8 + 0] = (float) c0 * d + m;
+            y[t * 8 + 1] = (float) c1 * d + m;
+            y[t * 8 + 2] = (float) c2 * d + m;
+            y[t * 8 + 3] = (float) c3 * d + m;
+            y[t * 8 + 4] = (float) c4 * d + m;
+            y[t * 8 + 5] = (float) c5 * d + m;
+            y[t * 8 + 6] = (float) c6 * d + m;
+            y[t * 8 + 7] = (float) c7 * d + m;
+        }
+        y += QK_MOSAIC_Q3_A128;
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5654,6 +5713,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I64:
             // nothing to validate
             break;
+        case GGML_TYPE_MOSAIC_Q2_G64:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_q2_g64, data, nb);
+            } break;
+        case GGML_TYPE_MOSAIC_Q2_G128:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_q2_g128, data, nb);
+            } break;
+        case GGML_TYPE_MOSAIC_Q3_A128:
+            {
+                VALIDATE_ROW_DATA_DM_F16_IMPL(block_mosaic_q3_a128, data, nb, d, m);
+            } break;
         default:
             {
                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);

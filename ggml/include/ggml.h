@@ -260,7 +260,10 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_MOSAIC_Q2_G64  = 44, // Mosaic 2-bit Gaussian levels, group 64
+        GGML_TYPE_MOSAIC_Q2_G128 = 45, // Mosaic 2-bit Gaussian levels, group 128
+        GGML_TYPE_MOSAIC_Q3_A128 = 46, // Mosaic 3-bit asymmetric, group 128
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]
