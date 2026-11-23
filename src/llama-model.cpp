@@ -2251,6 +2251,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
         switch (arch) {
             case LLM_ARCH_LLAMA:
+            case LLM_ARCH_QWEN2: // same build_qkv/build_attn/build_ffn/build_lora_mm paths as qwen3 (Mosaic v4.1)
             case LLM_ARCH_QWEN3:
             case LLM_ARCH_QWEN3MOE:
             case LLM_ARCH_QWEN35:
