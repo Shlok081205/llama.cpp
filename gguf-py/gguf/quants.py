@@ -1447,3 +1447,47 @@ class IQ4_XS(__Quant, qtype=GGMLQuantizationType.IQ4_XS):
         qs = np.take_along_axis(kvalues, qs, axis=-1).astype(np.float32).reshape((n_blocks, -1, 32))
 
         return (dl * qs).reshape((n_blocks, -1))
+
+
+def _dequantize_mosaic_q2_blocks(blocks: np.ndarray) -> np.ndarray:
+    n_blocks = blocks.shape[0]
+    d, qs = np.hsplit(blocks, [2])
+    d = d.view(np.float16).astype(np.float32)
+    codes = ((qs[:, :, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & np.uint8(0x03)).reshape((n_blocks, -1))
+    gauss4 = np.array([-1.5104176, -0.4527800, 0.4527800, 1.5104176], dtype=np.float32)
+    return d * gauss4[codes]
+
+
+class MOSAIC_Q2_G64(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q2_G64):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        return _dequantize_mosaic_q2_blocks(blocks)
+
+
+class MOSAIC_Q2_G128(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q2_G128):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        return _dequantize_mosaic_q2_blocks(blocks)
+
+
+class MOSAIC_Q3_A128(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q3_A128):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        dm, qs = np.hsplit(blocks, [4])
+        dm = dm.view(np.float16).astype(np.float32)
+        d = dm[:, 0:1]
+        m = dm[:, 1:2]
+        t = qs.reshape((n_blocks, 16, 3)).astype(np.uint32)
+        b0, b1, b2 = t[:, :, 0], t[:, :, 1], t[:, :, 2]
+        c = np.stack([
+            (b0 & 0x07),
+            ((b0 >> 3) & 0x07),
+            (((b0 >> 6) & 0x03) | ((b1 & 0x01) << 2)),
+            ((b1 >> 1) & 0x07),
+            ((b1 >> 4) & 0x07),
+            (((b1 >> 7) & 0x01) | ((b2 & 0x03) << 1)),
+            ((b2 >> 2) & 0x07),
+            ((b2 >> 5) & 0x07),
+        ], axis=-1).astype(np.int32) - 4
+        return d * c.reshape((n_blocks, 128)).astype(np.float32) + m
