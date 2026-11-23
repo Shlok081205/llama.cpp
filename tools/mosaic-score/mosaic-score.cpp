@@ -410,15 +410,134 @@ static int cmd_llama_score(int argc, char ** argv) {
     return 0;
 }
 
+// llama-topk: full-vocab log-probs of given candidate tokens at given positions, for a true
+// KL(teacher || model) over the teacher's top-K (+ tail) instead of an NLL difference on samples.
+//   in:  int32 n_reqs, int32 K; per request: int32 seq_len, int32 n_pos, int32 pos_start,
+//        int32 tokens[seq_len], int32 cand[n_pos * K]
+//   out: per request, per position: float logp[K], float max_logp (max over the whole vocab)
+static int cmd_llama_topk(int argc, char ** argv) {
+    if (argc < 6) {
+        std::fprintf(stderr, "Usage: %s llama-topk <gguf> <ngl> <in.bin> <out.bin>\n", argv[0]);
+        return 1;
+    }
+    const char * gguf_path = argv[2];
+    int32_t ngl            = std::atoi(argv[3]);
+    std::ifstream fin(argv[4], std::ios::binary);
+    if (!fin) {
+        std::fprintf(stderr, "Failed to open %s\n", argv[4]);
+        return 2;
+    }
+    int32_t n_reqs = 0, K = 0;
+    fin.read(reinterpret_cast<char *>(&n_reqs), sizeof(int32_t));
+    fin.read(reinterpret_cast<char *>(&K), sizeof(int32_t));
+    struct Req {
+        int32_t seq_len, n_pos, pos_start;
+        std::vector<int32_t> tokens, cand;
+    };
+    std::vector<Req> reqs(n_reqs);
+    int32_t max_seq_len = 1;
+    for (auto & q : reqs) {
+        fin.read(reinterpret_cast<char *>(&q.seq_len), sizeof(int32_t));
+        fin.read(reinterpret_cast<char *>(&q.n_pos), sizeof(int32_t));
+        fin.read(reinterpret_cast<char *>(&q.pos_start), sizeof(int32_t));
+        q.tokens.resize(q.seq_len);
+        q.cand.resize((size_t) q.n_pos * K);
+        fin.read(reinterpret_cast<char *>(q.tokens.data()), q.seq_len * sizeof(int32_t));
+        fin.read(reinterpret_cast<char *>(q.cand.data()), q.cand.size() * sizeof(int32_t));
+        if (q.pos_start < 0 || q.pos_start + q.n_pos > q.seq_len) {
+            std::fprintf(stderr, "Invalid positions [%d, %d) for seq_len %d\n", q.pos_start, q.pos_start + q.n_pos, q.seq_len);
+            return 2;
+        }
+        max_seq_len = std::max(max_seq_len, q.seq_len);
+    }
+    if (!fin) {
+        std::fprintf(stderr, "Malformed input binary %s\n", argv[4]);
+        return 2;
+    }
+
+    llama_backend_init();
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = ngl;
+    llama_model * model = llama_model_load_from_file(gguf_path, mparams);
+    if (!model) {
+        std::fprintf(stderr, "Failed to load model %s\n", gguf_path);
+        return 2;
+    }
+    const int32_t n_vocab   = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int32_t batch_cap = std::max<int32_t>(512, max_seq_len);
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx         = (uint32_t) std::max<int32_t>(1024, max_seq_len + 64);
+    cparams.n_batch       = (uint32_t) batch_cap;
+    cparams.n_ubatch      = (uint32_t) batch_cap;
+    cparams.n_outputs_max = (uint32_t) batch_cap;
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        std::fprintf(stderr, "Failed to create context\n");
+        llama_model_free(model);
+        return 3;
+    }
+    std::ofstream fout(argv[5], std::ios::binary);
+    llama_batch batch = llama_batch_init(batch_cap, 0, 1);
+    auto t0 = std::chrono::steady_clock::now();
+    int rc = 0;
+    for (int32_t r = 0; r < n_reqs && rc == 0; ++r) {
+        if (r > 0) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+        }
+        const auto & q = reqs[r];
+        batch.n_tokens = q.seq_len;
+        for (int32_t i = 0; i < q.seq_len; ++i) {
+            batch.token[i]     = q.tokens[i];
+            batch.pos[i]       = (llama_pos) i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = (i >= q.pos_start && i < q.pos_start + q.n_pos) ? 1 : 0;
+        }
+        if (llama_decode(ctx, batch) != 0) {
+            std::fprintf(stderr, "llama_decode failed at req %d (seq_len=%d)\n", r, q.seq_len);
+            rc = 4;
+            break;
+        }
+        std::vector<float> out((size_t) q.n_pos * (K + 1));
+        #pragma omp parallel for schedule(static) if(q.n_pos >= 8)
+        for (int32_t k = 0; k < q.n_pos; ++k) {
+            const float * lg = llama_get_logits_ith(ctx, q.pos_start + k);
+            float max_v = lg[0];
+            for (int32_t v = 1; v < n_vocab; ++v) max_v = std::max(max_v, lg[v]);
+            double sum_exp = 0.0;
+            for (int32_t v = 0; v < n_vocab; ++v) sum_exp += std::exp((double) lg[v] - max_v);
+            const double log_z = (double) max_v + std::log(sum_exp);
+            float * o = out.data() + (size_t) k * (K + 1);
+            for (int32_t j = 0; j < K; ++j) {
+                const int32_t c = q.cand[(size_t) k * K + j];
+                o[j] = (c >= 0 && c < n_vocab) ? (float) (lg[c] - log_z) : -1e30f;
+            }
+            o[K] = (float) (max_v - log_z);
+        }
+        fout.write(reinterpret_cast<const char *>(out.data()), out.size() * sizeof(float));
+        if ((r + 1) % 50 == 0 || r + 1 == n_reqs) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[llama-topk] %d/%d done (%.1fs)\n", r + 1, n_reqs, sec);
+        }
+    }
+    llama_batch_free(batch);
+    fout.close();
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+    return rc;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <ggml-test|llama-logits|llama-score> ...\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <ggml-test|llama-logits|llama-score|llama-topk> ...\n", argv[0]);
         return 1;
     }
     std::string cmd = argv[1];
     if (cmd == "ggml-test") return cmd_ggml_test(argc, argv);
     if (cmd == "llama-logits") return cmd_llama_logits(argc, argv);
     if (cmd == "llama-score") return cmd_llama_score(argc, argv);
+    if (cmd == "llama-topk") return cmd_llama_topk(argc, argv);
     std::fprintf(stderr, "Unknown subcommand: %s\n", argv[1]);
     return 1;
 }
