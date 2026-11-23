@@ -1,7 +1,7 @@
 // Mosaic types: CPU vec_dot (SIMD or scalar) vs float reference, and dequantize vs an independent decoder.
 //
 // Blocks are filled with random codes and scales (Mosaic supplies real codes; there is no quantizer).
-// The reference dot is sum(dequant(w) * dequant(q8_1(x))), so the only allowed difference is float
+// The reference dot is sum(dequant(w) * dequant(q8_K(x))), so the only allowed difference is float
 // rounding in the accumulation order.
 
 #include "ggml.h"
@@ -81,20 +81,21 @@ static int test_type(ggml_type type, int n, std::mt19937 & rng) {
     std::vector<float> x(n);
     for (auto & v : x) v = act(rng);
     const ggml_type vt = ttc->vec_dot_type;
-    if (vt != GGML_TYPE_Q8_1) { printf("%s: unexpected vec_dot_type\n", tt->type_name); return 1; }
+    if (vt != GGML_TYPE_Q8_K) { printf("%s: unexpected vec_dot_type\n", tt->type_name); return 1; }
     std::vector<uint8_t> xq(ggml_row_size(vt, n));
     ggml_get_type_traits_cpu(vt)->from_float(x.data(), xq.data(), n);
     std::vector<float> xd(n);
-    for (int b = 0; b < n / 32; ++b) {  // block_q8_1: fp16 d, fp16 s, int8 qs[32] (no to_float in ggml)
-        const uint8_t * yb = &xq[b * 36];
-        uint16_t dh; memcpy(&dh, yb, 2);
-        for (int j = 0; j < 32; ++j) xd[b * 32 + j] = f16_to_f32(dh) * (int8_t) yb[4 + j];
+    const size_t q8k_bytes = ggml_type_size(vt);  // block_q8_K: float d, int8 qs[256], int16 bsums[16] (no to_float in ggml)
+    for (int b = 0; b < n / 256; ++b) {
+        const uint8_t * yb = &xq[b * q8k_bytes];
+        float d; memcpy(&d, yb, 4);
+        for (int j = 0; j < 256; ++j) xd[b * 256 + j] = d * (int8_t) yb[4 + j];
     }
     double ref = 0.0, mag = 0.0;
     for (int i = 0; i < n; ++i) { ref += (double) wf[i] * xd[i]; mag += std::fabs((double) wf[i] * xd[i]); }
     float got = 0.0f;
     ttc->vec_dot(n, &got, 0, w.data(), 0, xq.data(), 0, 1);
-    // Q8_1's s field is fp16 (d * sum q): allow its rounding on top of fp32 accumulation error
+    // activations are Q8_K: allow fp32 accumulation error
     const double tol = 2e-3 * mag / std::sqrt((double) n) + 1e-4 * mag;
     const double err = std::fabs(got - ref);
     printf("%-15s n=%5d  got=%12.6f  ref=%12.6f  err=%.3g  tol=%.3g  %s\n",
@@ -134,10 +135,10 @@ static int test_mul_mat(ggml_type type, int n, int rows, int batch, int threads,
     ggml_graph_compute_with_ctx(ctx, gf, threads);
 
     // error relative to the RMS of the outputs: the two paths only differ in float summation order
-    std::vector<uint8_t> xq(ggml_row_size(GGML_TYPE_Q8_1, n));
+    std::vector<uint8_t> xq(ggml_row_size(ttc->vec_dot_type, n));
     double max_abs = 0.0, sq = 0.0;
     for (int b = 0; b < batch; ++b) {
-        ggml_get_type_traits_cpu(GGML_TYPE_Q8_1)->from_float(xd + (size_t) b * n, xq.data(), n);
+        ggml_get_type_traits_cpu(ttc->vec_dot_type)->from_float(xd + (size_t) b * n, xq.data(), n);
         for (int r = 0; r < rows; ++r) {
             float ref = 0.0f;
             ttc->vec_dot(n, &ref, 0, wd + r * row_bytes, 0, xq.data(), 0, 1);
@@ -159,7 +160,7 @@ int main() {
     std::mt19937 rng(1234);
     int fails = 0;
     for (ggml_type t : {GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128}) {
-        for (int n : {128, 512, 3584, 4096, 12288, 18944}) {
+        for (int n : {256, 512, 3584, 4096, 12288, 18944}) {
             for (int rep = 0; rep < 3; ++rep) {
                 fails += test_type(t, n, rng);
             }

@@ -103,20 +103,20 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
-void ggml_vec_dot_mosaic_q2_g64_q8_1 (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-void ggml_vec_dot_mosaic_q2_g128_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-void ggml_vec_dot_mosaic_q3_a128_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_mosaic_q2_g64_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_mosaic_q2_g128_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_mosaic_q3_a128_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+float ggml_mosaic_dot_scalar_ref(enum ggml_type type, int n, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy);
 
-// Batched Mosaic matmul helpers: decode a weight row once, then dot it with many Q8_1 rows.
+// Batched Mosaic matmul helpers: decode a weight row once, then dot it with many Q8_K rows.
 // ggml_mosaic_decoded_size returns 0 for non-Mosaic types.
 size_t ggml_mosaic_decoded_size(enum ggml_type type, int64_t n);
 void   ggml_mosaic_decode_row  (enum ggml_type type, int64_t n, const void * GGML_RESTRICT vx, void * GGML_RESTRICT dec);
-void   ggml_mosaic_col_scales  (int64_t n, const void * GGML_RESTRICT vy, float * GGML_RESTRICT dys, float * GGML_RESTRICT sys);
+void   ggml_mosaic_col_prep    (enum ggml_type type, int64_t n, const void * GGML_RESTRICT vy, float * GGML_RESTRICT ydy, float * GGML_RESTRICT ysum);
 float  ggml_mosaic_dot_decoded (enum ggml_type type, int64_t n, const void * GGML_RESTRICT dec, const void * GGML_RESTRICT vy,
-                                const float * GGML_RESTRICT dys, const float * GGML_RESTRICT sys);
-// four activation rows at once (decoded data loaded once, used four times)
+                                const float * GGML_RESTRICT ydy, const float * GGML_RESTRICT ysum);
 void   ggml_mosaic_dot_decoded_x4(enum ggml_type type, int64_t n, const void * GGML_RESTRICT dec,
-                                  const void * const * vys, const float * const * dys, const float * const * sys, float * out);
+                                  const void * const * vys, const float * const * ydy, const float * const * ysum, float * out);
 
 #ifdef __cplusplus
 }

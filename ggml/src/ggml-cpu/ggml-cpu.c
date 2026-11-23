@@ -421,20 +421,20 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_MOSAIC_Q2_G64] = {
         .from_float               = NULL,
-        .vec_dot                  = ggml_vec_dot_mosaic_q2_g64_q8_1,
-        .vec_dot_type             = GGML_TYPE_Q8_1,
+        .vec_dot                  = ggml_vec_dot_mosaic_q2_g64_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
     [GGML_TYPE_MOSAIC_Q2_G128] = {
         .from_float               = NULL,
-        .vec_dot                  = ggml_vec_dot_mosaic_q2_g128_q8_1,
-        .vec_dot_type             = GGML_TYPE_Q8_1,
+        .vec_dot                  = ggml_vec_dot_mosaic_q2_g128_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
     [GGML_TYPE_MOSAIC_Q3_A128] = {
         .from_float               = NULL,
-        .vec_dot                  = ggml_vec_dot_mosaic_q3_a128_q8_1,
-        .vec_dot_type             = GGML_TYPE_Q8_1,
+        .vec_dot                  = ggml_vec_dot_mosaic_q3_a128_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
     [GGML_TYPE_I32] = {
@@ -1234,10 +1234,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // each weight row once per chunk and reuse it for every src1 row, instead of unpacking the
     // 2/3-bit codes again for each (row, column) pair. Exact same integer sums as vec_dot.
     const size_t mosaic_dec = ggml_mosaic_decoded_size(type, ne00);
-    if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ne02 == 1 && ne03 == 1 && vec_dot_type == GGML_TYPE_Q8_1 &&
+    if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ne02 == 1 && ne03 == 1 && vec_dot_type == GGML_TYPE_Q8_K &&
         (src1_cont || src1->type != vec_dot_type)) {
         const size_t  stride = (mosaic_dec + 63) & ~(size_t) 63;
-        const int64_t nsub   = ne00 / QK8_1;
+        const int64_t nsub   = ne00 / 32;   // >= 2 * (blocks per row) floats per column
         char * buf = (char *) malloc(stride * blck_0 + 8 * (size_t) nsub * sizeof(float) + 64);
         if (buf != NULL) {
             float * scl = (float *) (buf + stride * blck_0);   // 4 columns x (dys, sys)
@@ -1260,7 +1260,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         cols[j] = (const char *) wdata + (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size;
                         outs[j] = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
                         float * d = scl + j * 2 * nsub;
-                        ggml_mosaic_col_scales(ne00, cols[j], d, d + nsub);
+                        ggml_mosaic_col_prep(type, ne00, cols[j], d, d + nsub);
                         dys[j] = d;
                         sys[j] = d + nsub;
                     }
