@@ -1,0 +1,5 @@
+# llama-mosaic-score: batch NLL / choice-logit scorer used by scripts/eval_full_suite.py (Stage 2)
+set(TARGET llama-mosaic-score)
+add_executable(${TARGET} mosaic-score.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -1,0 +1,117 @@
+// Mosaic types: CPU vec_dot (SIMD or scalar) vs float reference, and dequantize vs an independent decoder.
+//
+// Blocks are filled with random codes and scales (Mosaic supplies real codes; there is no quantizer).
+// The reference dot is sum(dequant(w) * dequant(q8_1(x))), so the only allowed difference is float
+// rounding in the accumulation order.
+
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static const float L2[4] = {-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f};
+
+static uint16_t f32_to_f16(float f) { return ggml_fp32_to_fp16(f); }
+static float    f16_to_f32(uint16_t h) { return ggml_fp16_to_fp32(h); }
+
+// independent decoders, written from the format description (not from ggml-quants.c)
+static void decode_q2(const uint8_t * blk, int qk, float * out) {
+    uint16_t dh; memcpy(&dh, blk, 2);
+    const float d = f16_to_f32(dh);
+    for (int e = 0; e < qk; ++e) {
+        const int u = (blk[2 + e / 4] >> (2 * (e % 4))) & 3;
+        out[e] = d * L2[u];
+    }
+}
+
+static void decode_q3(const uint8_t * blk, float * out) {
+    uint16_t dh, mh; memcpy(&dh, blk, 2); memcpy(&mh, blk + 2, 2);
+    const float d = f16_to_f32(dh), m = f16_to_f32(mh);
+    const uint8_t * qs = blk + 4;
+    for (int e = 0; e < 128; ++e) {
+        int c = 0;
+        for (int b = 0; b < 3; ++b) {
+            const int bit = 3 * e + b;
+            c |= ((qs[bit / 8] >> (bit % 8)) & 1) << b;
+        }
+        out[e] = d * (c - 4) + m;
+    }
+}
+
+static int test_type(ggml_type type, int n, std::mt19937 & rng) {
+    const auto * tt  = ggml_get_type_traits(type);
+    const auto * ttc = ggml_get_type_traits_cpu(type);
+    const int qk = (int) tt->blck_size;
+    const size_t row_bytes = ggml_row_size(type, n);
+    std::vector<uint8_t> w(row_bytes);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.002f, 0.05f), offs(-0.02f, 0.02f), act(-3.0f, 3.0f);
+    for (auto & b : w) b = (uint8_t) byte(rng);
+    const size_t bsz = tt->type_size;
+    for (int i = 0; i < n / qk; ++i) {
+        const uint16_t d = f32_to_f16(scale(rng));
+        memcpy(&w[i * bsz], &d, 2);
+        if (type == GGML_TYPE_MOSAIC_Q3_A128) {
+            const uint16_t m = f32_to_f16(offs(rng));
+            memcpy(&w[i * bsz + 2], &m, 2);
+        }
+    }
+
+    // 1) dequantize == independent decoder (bit-exact)
+    std::vector<float> wf(n), wr(n);
+    tt->to_float(w.data(), wf.data(), n);
+    for (int i = 0; i < n / qk; ++i) {
+        if (type == GGML_TYPE_MOSAIC_Q3_A128) decode_q3(&w[i * bsz], &wr[i * qk]);
+        else                                  decode_q2(&w[i * bsz], qk, &wr[i * qk]);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (wf[i] != wr[i]) {
+            printf("%s: dequant mismatch at %d: %g vs %g\n", tt->type_name, i, wf[i], wr[i]);
+            return 1;
+        }
+    }
+
+    // 2) vec_dot vs float reference on the same quantized activations
+    std::vector<float> x(n);
+    for (auto & v : x) v = act(rng);
+    const ggml_type vt = ttc->vec_dot_type;
+    if (vt != GGML_TYPE_Q8_1) { printf("%s: unexpected vec_dot_type\n", tt->type_name); return 1; }
+    std::vector<uint8_t> xq(ggml_row_size(vt, n));
+    ggml_get_type_traits_cpu(vt)->from_float(x.data(), xq.data(), n);
+    std::vector<float> xd(n);
+    for (int b = 0; b < n / 32; ++b) {  // block_q8_1: fp16 d, fp16 s, int8 qs[32] (no to_float in ggml)
+        const uint8_t * yb = &xq[b * 36];
+        uint16_t dh; memcpy(&dh, yb, 2);
+        for (int j = 0; j < 32; ++j) xd[b * 32 + j] = f16_to_f32(dh) * (int8_t) yb[4 + j];
+    }
+    double ref = 0.0, mag = 0.0;
+    for (int i = 0; i < n; ++i) { ref += (double) wf[i] * xd[i]; mag += std::fabs((double) wf[i] * xd[i]); }
+    float got = 0.0f;
+    ttc->vec_dot(n, &got, 0, w.data(), 0, xq.data(), 0, 1);
+    // Q8_1's s field is fp16 (d * sum q): allow its rounding on top of fp32 accumulation error
+    const double tol = 2e-3 * mag / std::sqrt((double) n) + 1e-4 * mag;
+    const double err = std::fabs(got - ref);
+    printf("%-15s n=%5d  got=%12.6f  ref=%12.6f  err=%.3g  tol=%.3g  %s\n",
+           tt->type_name, n, got, ref, err, tol, err <= tol ? "ok" : "FAIL");
+    return err <= tol ? 0 : 1;
+}
+
+int main() {
+    ggml_cpu_init();
+    std::mt19937 rng(1234);
+    int fails = 0;
+    for (ggml_type t : {GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128}) {
+        for (int n : {128, 512, 3584, 4096, 12288, 18944}) {
+            for (int rep = 0; rep < 3; ++rep) {
+                fails += test_type(t, n, rng);
+            }
+        }
+    }
+    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+    return fails ? 1 : 0;
+}
