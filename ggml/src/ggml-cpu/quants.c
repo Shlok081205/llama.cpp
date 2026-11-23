@@ -1385,3 +1385,262 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+static inline float ggml_vec_dot_mosaic_q2_block_q8_1(ggml_fp16_t dx_half, const uint8_t * GGML_RESTRICT qs, const block_q8_1 * GGML_RESTRICT yb, int qi) {
+    const float dx = GGML_CPU_FP16_TO_FP32(dx_half);
+    float sum_blk = 0.0f;
+    for (int k = 0; k < qi; ++k) {
+        const float dy = GGML_CPU_FP16_TO_FP32(yb[k].d);
+        const float sy = GGML_CPU_FP16_TO_FP32(yb[k].s);
+        const uint8_t * GGML_RESTRICT qx = &qs[k * 8];
+        const int8_t  * GGML_RESTRICT qy = yb[k].qs;
+        int32_t sum_b0 = 0;
+        int32_t sum_b1 = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t b = qx[j];
+            const int8_t * GGML_RESTRICT yq = &qy[j * 4];
+            sum_b0 += ((b & 0x01) ? yq[0] : 0) + ((b & 0x04) ? yq[1] : 0) + ((b & 0x10) ? yq[2] : 0) + ((b & 0x40) ? yq[3] : 0);
+            sum_b1 += ((b & 0x02) ? yq[0] : 0) + ((b & 0x08) ? yq[1] : 0) + ((b & 0x20) ? yq[2] : 0) + ((b & 0x80) ? yq[3] : 0);
+        }
+        sum_blk += dy * (1.9631976f * (float) sum_b1 + 1.0576376f * (float) sum_b0) - 1.5104176f * sy;
+    }
+    return dx * sum_blk;
+}
+
+static void ggml_vec_dot_mosaic_q2_g64_q8_1_scalar(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_MOSAIC_Q2_G64 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_mosaic_q2_g64 * GGML_RESTRICT x = vx;
+    const block_q8_1          * GGML_RESTRICT y = vy;
+    const int qi = QK_MOSAIC_Q2_G64 / QK8_1;
+    const int nb = n / QK_MOSAIC_Q2_G64;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        sumf += ggml_vec_dot_mosaic_q2_block_q8_1(x[i].d, x[i].qs, &y[i * qi], qi);
+    }
+    *s = sumf;
+}
+
+static void ggml_vec_dot_mosaic_q2_g128_q8_1_scalar(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_MOSAIC_Q2_G128 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_mosaic_q2_g128 * GGML_RESTRICT x = vx;
+    const block_q8_1           * GGML_RESTRICT y = vy;
+    const int qi = QK_MOSAIC_Q2_G128 / QK8_1;
+    const int nb = n / QK_MOSAIC_Q2_G128;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        sumf += ggml_vec_dot_mosaic_q2_block_q8_1(x[i].d, x[i].qs, &y[i * qi], qi);
+    }
+    *s = sumf;
+}
+
+static void ggml_vec_dot_mosaic_q3_a128_q8_1_scalar(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_MOSAIC_Q3_A128 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_mosaic_q3_a128 * GGML_RESTRICT x = vx;
+    const block_q8_1           * GGML_RESTRICT y = vy;
+    const int qi = QK_MOSAIC_Q3_A128 / QK8_1;
+    const int nb = n / QK_MOSAIC_Q3_A128;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float m = GGML_CPU_FP16_TO_FP32(x[i].m);
+        float sum_yd_u = 0.0f;
+        float sum_ys   = 0.0f;
+        for (int k = 0; k < qi; ++k) {
+            const block_q8_1 * GGML_RESTRICT yb = &y[i * qi + k];
+            const float dy = GGML_CPU_FP16_TO_FP32(yb->d);
+            const float sy = GGML_CPU_FP16_TO_FP32(yb->s);
+            const uint8_t * GGML_RESTRICT qx = &x[i].qs[k * 12];
+            const int8_t  * GGML_RESTRICT qy = yb->qs;
+            int32_t sum_u = 0;
+            for (int t = 0; t < 4; ++t) {
+                const uint32_t b0 = qx[t * 3 + 0];
+                const uint32_t b1 = qx[t * 3 + 1];
+                const uint32_t b2 = qx[t * 3 + 2];
+                const int8_t * GGML_RESTRICT yq = &qy[t * 8];
+                sum_u += (int32_t) (b0 & 0x07u) * yq[0]
+                       + (int32_t) ((b0 >> 3) & 0x07u) * yq[1]
+                       + (int32_t) (((b0 >> 6) & 0x03u) | ((b1 & 0x01u) << 2)) * yq[2]
+                       + (int32_t) ((b1 >> 1) & 0x07u) * yq[3]
+                       + (int32_t) ((b1 >> 4) & 0x07u) * yq[4]
+                       + (int32_t) (((b1 >> 7) & 0x01u) | ((b2 & 0x03u) << 1)) * yq[5]
+                       + (int32_t) ((b2 >> 2) & 0x07u) * yq[6]
+                       + (int32_t) ((b2 >> 5) & 0x07u) * yq[7];
+            }
+            sum_yd_u += dy * (float) sum_u;
+            sum_ys   += sy;
+        }
+        sumf += d * sum_yd_u + (m - 4.0f * d) * sum_ys;
+    }
+
+    *s = sumf;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mosaic SIMD kernels (AVX2; AVX-VNNI / AVX512-VNNI dot products when available).
+// Layouts (must match src/quantization/mosaic_gguf.py):
+//   Q2_G64/G128: consecutive 2-bit codes, byte j = elements 4j..4j+3 at shifts 0,2,4,6;
+//                w = d * L[u], L[u] = -1.5104176 + 1.0576376*b0 + 1.9631976*b1 (u = b0 + 2*b1)
+//   Q3_A128:     LSB-first 3-bit stream, 3 bytes = 8 codes; w = d*(c-4) + m
+// Per Q8_1 sub-block (32 activations q, scale dy, s = dy*sum(q)):
+//   Q2: dx*dy*(c0*sum(u*q) + (c1-2*c0)*sum(b1*q)) - 1.5104176*dx*s   (exact: sum(b0*q) = sum(u*q) - 2*sum(b1*q))
+//   Q3: d*dy*sum(c*q) + (m - 4d)*s
+// ---------------------------------------------------------------------------------------------
+#if defined(__AVX2__)
+#include <immintrin.h>
+
+static inline __m256i mosaic_dot_u8s8(__m256i u, __m256i s) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s);
+#elif defined(__AVXVNNI__)
+    return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s);
+#else
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+#endif
+}
+
+static inline float mosaic_hsum_ps(__m256 v) {
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    return _mm_cvtss_f32(r);
+}
+
+// codes of one 32-element Q2 sub-block (8 bytes) -> u and b1 as bytes, in element order
+static inline void mosaic_q2_unpack32(const uint8_t * GGML_RESTRICT q, __m256i * u, __m256i * b1) {
+    int64_t q64;
+    memcpy(&q64, q, 8);
+    const __m256i v = _mm256_shuffle_epi8(_mm256_set1_epi64x(q64), _mm256_setr_epi8(
+        0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3,
+        4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7));
+    const __m256i m0  = _mm256_set1_epi32(0x40100401);         // bytes 1, 4, 16, 64  (bit 0 of each code)
+    const __m256i m1  = _mm256_set1_epi32((int) 0x80200802u);  // bytes 2, 8, 32, 128 (bit 1 of each code)
+    const __m256i one = _mm256_set1_epi8(1);
+    const __m256i b0  = _mm256_min_epu8(_mm256_and_si256(v, m0), one);
+    *b1 = _mm256_min_epu8(_mm256_and_si256(v, m1), one);
+    *u  = _mm256_add_epi8(b0, _mm256_add_epi8(*b1, *b1));
+}
+
+static float mosaic_q2_dot_avx2(const uint8_t * GGML_RESTRICT blocks, size_t block_bytes, int nb, int qi,
+                                const block_q8_1 * GGML_RESTRICT y) {
+    const float c0 = 1.0576376f;
+    const float cb = 1.9631976f - 2.0f * 1.0576376f;
+    __m256 acc_u  = _mm256_setzero_ps();
+    __m256 acc_b1 = _mm256_setzero_ps();
+    float acc_s = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * blk = blocks + (size_t) i * block_bytes;
+        ggml_fp16_t dh;
+        memcpy(&dh, blk, sizeof(dh));
+        const float dx = GGML_CPU_FP16_TO_FP32(dh);
+        const uint8_t * qs = blk + sizeof(ggml_fp16_t);
+        float sy = 0.0f;
+        for (int k = 0; k < qi; ++k) {
+            const block_q8_1 * yb = &y[i * qi + k];
+            __m256i u, b1;
+            mosaic_q2_unpack32(qs + k * 8, &u, &b1);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *) yb->qs);
+            const __m256  d  = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(yb->d));
+            acc_u  = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(mosaic_dot_u8s8(u,  qy)), acc_u);
+            acc_b1 = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(mosaic_dot_u8s8(b1, qy)), acc_b1);
+            sy += GGML_CPU_FP16_TO_FP32(yb->s);
+        }
+        acc_s += dx * sy;
+    }
+    return c0 * mosaic_hsum_ps(acc_u) + cb * mosaic_hsum_ps(acc_b1) - 1.5104176f * acc_s;
+}
+
+// 12 bytes = 32 3-bit codes -> bytes in element order
+static inline __m256i mosaic_q3_unpack32(const uint8_t * GGML_RESTRICT q) {
+    int64_t lo;
+    int32_t hi;
+    memcpy(&lo, q, 8);
+    memcpy(&hi, q + 8, 4);
+    const __m128i v128 = _mm_insert_epi32(_mm_cvtsi64_si128(lo), hi, 2);
+    // dword j holds 24-bit group j/2 (bytes 3g..3g+2); odd dwords use its upper 12 bits
+    const __m256i g = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(v128), _mm256_setr_epi8(
+        0,1,2,-1, 0,1,2,-1, 3,4,5,-1,  3,4,5,-1,
+        6,7,8,-1, 6,7,8,-1, 9,10,11,-1, 9,10,11,-1));
+    const __m256i x = _mm256_srlv_epi32(g, _mm256_setr_epi32(0, 12, 0, 12, 0, 12, 0, 12));
+    // 4 codes at bits 0,3,6,9 -> bytes 0..3
+    return _mm256_or_si256(
+        _mm256_or_si256(_mm256_and_si256(x, _mm256_set1_epi32(0x7)),
+                        _mm256_and_si256(_mm256_slli_epi32(x, 5),  _mm256_set1_epi32(0x700))),
+        _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(x, 10), _mm256_set1_epi32(0x70000)),
+                        _mm256_and_si256(_mm256_slli_epi32(x, 15), _mm256_set1_epi32(0x7000000))));
+}
+
+static float mosaic_q3_a128_dot_avx2(const block_mosaic_q3_a128 * GGML_RESTRICT x, int nb, const block_q8_1 * GGML_RESTRICT y) {
+    const int qi = QK_MOSAIC_Q3_A128 / QK8_1;
+    __m256 acc = _mm256_setzero_ps();
+    float acc_s = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float m = GGML_CPU_FP16_TO_FP32(x[i].m);
+        float sy = 0.0f;
+        for (int k = 0; k < qi; ++k) {
+            const block_q8_1 * yb = &y[i * qi + k];
+            const __m256i c  = mosaic_q3_unpack32(x[i].qs + k * 12);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *) yb->qs);
+            const __m256  dd = _mm256_set1_ps(d * GGML_CPU_FP16_TO_FP32(yb->d));
+            acc = _mm256_fmadd_ps(dd, _mm256_cvtepi32_ps(mosaic_dot_u8s8(c, qy)), acc);
+            sy += GGML_CPU_FP16_TO_FP32(yb->s);
+        }
+        acc_s += (m - 4.0f * d) * sy;
+    }
+    return mosaic_hsum_ps(acc) + acc_s;
+}
+#endif // __AVX2__
+
+void ggml_vec_dot_mosaic_q2_g64_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(n % QK_MOSAIC_Q2_G64 == 0);
+    assert(nrc == 1);
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc);
+    *s = mosaic_q2_dot_avx2((const uint8_t *) vx, sizeof(block_mosaic_q2_g64), n / QK_MOSAIC_Q2_G64,
+                            QK_MOSAIC_Q2_G64 / QK8_1, (const block_q8_1 *) vy);
+#else
+    ggml_vec_dot_mosaic_q2_g64_q8_1_scalar(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_mosaic_q2_g128_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(n % QK_MOSAIC_Q2_G128 == 0);
+    assert(nrc == 1);
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc);
+    *s = mosaic_q2_dot_avx2((const uint8_t *) vx, sizeof(block_mosaic_q2_g128), n / QK_MOSAIC_Q2_G128,
+                            QK_MOSAIC_Q2_G128 / QK8_1, (const block_q8_1 *) vy);
+#else
+    ggml_vec_dot_mosaic_q2_g128_q8_1_scalar(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_mosaic_q3_a128_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(n % QK_MOSAIC_Q3_A128 == 0);
+    assert(nrc == 1);
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc);
+    *s = mosaic_q3_a128_dot_avx2((const block_mosaic_q3_a128 *) vx, n / QK_MOSAIC_Q3_A128, (const block_q8_1 *) vy);
+#else
+    ggml_vec_dot_mosaic_q3_a128_q8_1_scalar(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
