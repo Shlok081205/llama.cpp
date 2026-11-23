@@ -6298,6 +6298,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_MOSAIC_Q2_G64:
+                    case GGML_TYPE_MOSAIC_Q2_G128:
+                    case GGML_TYPE_MOSAIC_Q3_A128:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -6338,6 +6341,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_I32:
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_MOSAIC_Q2_G64:
+                    case GGML_TYPE_MOSAIC_Q2_G128:
+                    case GGML_TYPE_MOSAIC_Q3_A128:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:

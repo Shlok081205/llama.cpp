@@ -43,6 +43,42 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_mosaic_q2_pair(const float d, const uint8_t * qs, const int iqs, float2 & v) {
+    const uint8_t b = qs[iqs >> 2];
+    const int shift = (iqs & 2) << 1;
+    const int c0 = (b >> (shift + 0)) & 0x03;
+    const int c1 = (b >> (shift + 2)) & 0x03;
+    v.x = d * ((c0 & 2) ? ((c0 & 1) ? 1.5104176f : 0.4527800f) : ((c0 & 1) ? -0.4527800f : -1.5104176f));
+    v.y = d * ((c1 & 2) ? ((c1 & 1) ? 1.5104176f : 0.4527800f) : ((c1 & 1) ? -0.4527800f : -1.5104176f));
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q2_g64(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q2_g64 * x = (const block_mosaic_q2_g64 *) vx;
+    dequantize_mosaic_q2_pair(__half2float(x[ib].d), x[ib].qs, iqs, v);
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q2_g128(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q2_g128 * x = (const block_mosaic_q2_g128 *) vx;
+    dequantize_mosaic_q2_pair(__half2float(x[ib].d), x[ib].qs, iqs, v);
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q3_a128(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q3_a128 * x = (const block_mosaic_q3_a128 *) vx;
+    const int bit = iqs * 3;
+    const int byte_idx = bit >> 3;
+    const int bit_off = bit & 7;
+    uint32_t word = (uint32_t) x[ib].qs[byte_idx];
+    if (byte_idx + 1 < 48) {
+        word |= ((uint32_t) x[ib].qs[byte_idx + 1] << 8);
+    }
+    word >>= bit_off;
+    const int c0 = (int) (word & 0x07u) - 4;
+    const int c1 = (int) ((word >> 3) & 0x07u) - 4;
+    const float2 dm = __half22float2(x[ib].dm);
+    v.x = (float) c0 * dm.x + dm.y;
+    v.y = (float) c1 * dm.x + dm.y;
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

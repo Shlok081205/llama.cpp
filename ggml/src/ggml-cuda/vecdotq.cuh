@@ -1441,3 +1441,73 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
 }
+
+#define VDR_MOSAIC_Q2_G64_Q8_1_MMVQ  1
+#define VDR_MOSAIC_Q2_G128_Q8_1_MMVQ 1
+#define VDR_MOSAIC_Q3_A128_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_mosaic_q2_subblock_q8_1(
+    const ggml_half d_half, const uint8_t * __restrict__ qs, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    int sum_b0 = 0;
+    int sum_b1 = 0;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const uint32_t q_bytes = (uint32_t) get_int_b2(qs, iqs * 2 + w);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t B = (q_bytes >> (k * 8)) & 0xFFu;
+            const uint32_t b0_vec = ((B & 0x55u) * 0x00041041u) & 0x01010101u;
+            const uint32_t b1_vec = (((B >> 1) & 0x55u) * 0x00041041u) & 0x01010101u;
+            const int u = get_int_b4(bq8_1[iqs].qs, w * 4 + k);
+            sum_b0 = ggml_cuda_dp4a((int) b0_vec, u, sum_b0);
+            sum_b1 = ggml_cuda_dp4a((int) b1_vec, u, sum_b1);
+        }
+    }
+    const float2 ds8 = __half22float2(bq8_1[iqs].ds);
+    const float  d_w = __half2float(d_half);
+    return d_w * (ds8.x * (1.9631976f * (float) sum_b1 + 1.0576376f * (float) sum_b0) - 1.5104176f * ds8.y);
+}
+
+static __device__ __forceinline__ float vec_dot_mosaic_q2_g64_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q2_g64 * bq2 = (const block_mosaic_q2_g64 *) vbq + kbx;
+    return vec_dot_mosaic_q2_subblock_q8_1(bq2->d, bq2->qs, bq8_1, iqs);
+}
+
+static __device__ __forceinline__ float vec_dot_mosaic_q2_g128_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q2_g128 * bq2 = (const block_mosaic_q2_g128 *) vbq + kbx;
+    return vec_dot_mosaic_q2_subblock_q8_1(bq2->d, bq2->qs, bq8_1, iqs);
+}
+
+static __device__ __forceinline__ int mosaic_q3_unpack4(const uint32_t x12) {
+    return (int) (
+        (x12 & 0x00000007u) |
+        ((x12 <<  5) & 0x00000700u) |
+        ((x12 << 10) & 0x00070000u) |
+        ((x12 << 15) & 0x07000000u)
+    );
+}
+
+static __device__ __forceinline__ float vec_dot_mosaic_q3_a128_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q3_a128 * bq3 = (const block_mosaic_q3_a128 *) vbq + kbx;
+
+    const uint32_t w0 = (uint32_t) get_int_b4(bq3->qs, iqs * 3 + 0);
+    const uint32_t w1 = (uint32_t) get_int_b4(bq3->qs, iqs * 3 + 1);
+    const uint32_t w2 = (uint32_t) get_int_b4(bq3->qs, iqs * 3 + 2);
+
+    int sumi = 0;
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w0),                     get_int_b4(bq8_1[iqs].qs, 0), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w0 >> 12),               get_int_b4(bq8_1[iqs].qs, 1), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4((w0 >> 24) | (w1 << 8)), get_int_b4(bq8_1[iqs].qs, 2), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w1 >> 4),                get_int_b4(bq8_1[iqs].qs, 3), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w1 >> 16),               get_int_b4(bq8_1[iqs].qs, 4), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4((w1 >> 28) | (w2 << 4)), get_int_b4(bq8_1[iqs].qs, 5), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w2 >> 8),                get_int_b4(bq8_1[iqs].qs, 6), sumi);
+    sumi = ggml_cuda_dp4a(mosaic_q3_unpack4(w2 >> 20),               get_int_b4(bq8_1[iqs].qs, 7), sumi);
+
+    const float2 dm  = __half22float2(bq3->dm);
+    const float2 ds8 = __half22float2(bq8_1[iqs].ds);
+    return dm.x * ds8.x * (float) sumi + (dm.y - 4.0f * dm.x) * ds8.y;
+}
