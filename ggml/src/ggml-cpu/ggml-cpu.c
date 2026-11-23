@@ -1230,6 +1230,59 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
+    // Mosaic types with several src1 rows (prompt processing, speculative verification): decode
+    // each weight row once per chunk and reuse it for every src1 row, instead of unpacking the
+    // 2/3-bit codes again for each (row, column) pair. Exact same integer sums as vec_dot.
+    const size_t mosaic_dec = ggml_mosaic_decoded_size(type, ne00);
+    if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ne02 == 1 && ne03 == 1 && vec_dot_type == GGML_TYPE_Q8_1 &&
+        (src1_cont || src1->type != vec_dot_type)) {
+        const size_t  stride = (mosaic_dec + 63) & ~(size_t) 63;
+        const int64_t nsub   = ne00 / QK8_1;
+        char * buf = (char *) malloc(stride * blck_0 + 8 * (size_t) nsub * sizeof(float) + 64);
+        if (buf != NULL) {
+            float * scl = (float *) (buf + stride * blck_0);   // 4 columns x (dys, sys)
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int64_t nr = MIN(blck_0, ir0_end - iir0);
+                for (int64_t r = 0; r < nr; ++r) {
+                    ggml_mosaic_decode_row(type, ne00, (const char *) src0->data + (iir0 + r) * nb01, buf + r * stride);
+                }
+                for (int64_t ir1 = ir1_start; ir1 < ir1_end; ir1 += 4) {
+                    const int64_t nc = MIN(4, ir1_end - ir1);
+                    const void  * cols[4];
+                    float       * outs[4];
+                    const float * dys[4];
+                    const float * sys[4];
+                    for (int64_t j = 0; j < nc; ++j) {
+                        const int64_t c   = ir1 + j;
+                        const int64_t i13 = (c / (ne12 * ne1));
+                        const int64_t i12 = (c - i13 * ne12 * ne1) / ne1;
+                        const int64_t i11 = (c - i13 * ne12 * ne1 - i12 * ne1);
+                        cols[j] = (const char *) wdata + (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size;
+                        outs[j] = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                        float * d = scl + j * 2 * nsub;
+                        ggml_mosaic_col_scales(ne00, cols[j], d, d + nsub);
+                        dys[j] = d;
+                        sys[j] = d + nsub;
+                    }
+                    for (int64_t r = 0; r < nr; ++r) {
+                        const char * dec = buf + r * stride;
+                        if (nc == 4) {
+                            float v[4];
+                            ggml_mosaic_dot_decoded_x4(type, ne00, dec, cols, dys, sys, v);
+                            for (int j = 0; j < 4; ++j) outs[j][iir0 + r] = v[j];
+                        } else {
+                            for (int64_t j = 0; j < nc; ++j) {
+                                outs[j][iir0 + r] = ggml_mosaic_dot_decoded(type, ne00, dec, cols[j], dys[j], sys[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            free(buf);
+            return;
+        }
+    }
+
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
     // attempt to reduce false-sharing (does not seem to make a difference)

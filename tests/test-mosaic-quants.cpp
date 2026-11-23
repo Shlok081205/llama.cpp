@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -101,6 +102,58 @@ static int test_type(ggml_type type, int n, std::mt19937 & rng) {
     return err <= tol ? 0 : 1;
 }
 
+// 3) ggml_mul_mat with several src1 rows (the batched decode-once path) == per-pair vec_dot
+static int test_mul_mat(ggml_type type, int n, int rows, int batch, int threads, std::mt19937 & rng) {
+    const auto * tt  = ggml_get_type_traits(type);
+    const auto * ttc = ggml_get_type_traits_cpu(type);
+    const int qk = (int) tt->blck_size;
+    const size_t row_bytes = ggml_row_size(type, n);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.002f, 0.05f), offs(-0.02f, 0.02f), act(-3.0f, 3.0f);
+
+    ggml_init_params ip = { (size_t) 64 * 1024 * 1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * W = ggml_new_tensor_2d(ctx, type, n, rows);
+    ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, batch);
+    uint8_t * wd = (uint8_t *) W->data;
+    for (size_t i = 0; i < row_bytes * rows; ++i) wd[i] = (uint8_t) byte(rng);
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < n / qk; ++i) {
+            uint8_t * blk = wd + r * row_bytes + i * tt->type_size;
+            const uint16_t d = f32_to_f16(scale(rng));
+            memcpy(blk, &d, 2);
+            if (type == GGML_TYPE_MOSAIC_Q3_A128) { const uint16_t m = f32_to_f16(offs(rng)); memcpy(blk + 2, &m, 2); }
+        }
+    }
+    float * xd = (float *) X->data;
+    for (int i = 0; i < n * batch; ++i) xd[i] = act(rng);
+
+    ggml_tensor * Y = ggml_mul_mat(ctx, W, X);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, Y);
+    ggml_graph_compute_with_ctx(ctx, gf, threads);
+
+    // error relative to the RMS of the outputs: the two paths only differ in float summation order
+    std::vector<uint8_t> xq(ggml_row_size(GGML_TYPE_Q8_1, n));
+    double max_abs = 0.0, sq = 0.0;
+    for (int b = 0; b < batch; ++b) {
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_1)->from_float(xd + (size_t) b * n, xq.data(), n);
+        for (int r = 0; r < rows; ++r) {
+            float ref = 0.0f;
+            ttc->vec_dot(n, &ref, 0, wd + r * row_bytes, 0, xq.data(), 0, 1);
+            const float got = ((float *) Y->data)[(size_t) b * rows + r];
+            max_abs = std::max(max_abs, (double) std::fabs(got - ref));
+            sq += (double) ref * ref;
+        }
+    }
+    ggml_free(ctx);
+    const double worst = max_abs / std::sqrt(sq / ((double) rows * batch));
+    const bool ok = worst <= 1e-5;
+    printf("%-15s mul_mat n=%5d rows=%d batch=%d threads=%d  max err/rms=%.2e  %s\n",
+           tt->type_name, n, rows, batch, threads, worst, ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main() {
     ggml_cpu_init();
     std::mt19937 rng(1234);
@@ -109,6 +162,11 @@ int main() {
         for (int n : {128, 512, 3584, 4096, 12288, 18944}) {
             for (int rep = 0; rep < 3; ++rep) {
                 fails += test_type(t, n, rng);
+            }
+        }
+        for (int batch : {1, 5, 8}) {
+            for (int threads : {1, 4}) {
+                fails += test_mul_mat(t, 4096, 48, batch, threads, rng);
             }
         }
     }
