@@ -140,7 +140,13 @@ static bool server_prepare_params(common_params & params, server_role_type role_
                                      params.n_ctx == 0 &&
                                      (uint32_t) params.fit_params_min_ctx != UINT32_MAX;
 
-    if (ctx_pool_auto_sized) {
+    if (ctx_pool_auto_sized && params.fit_params) {
+        // --fit sizes the pool: at most n_parallel * kv_unified_per_slot, smaller when VRAM is short (down to
+        // --fit-ctx), and only then are layers moved off the GPU; it measures again at every load and wake
+        params.fit_params_max_ctx = (uint32_t) (params.n_parallel * params.kv_unified_per_slot);
+        SRV_INF("--kv-unified-per-slot: KV pool of up to n_parallel * kv_unified_per_slot = %d * %d = %u, sized by --fit\n",
+                params.n_parallel, params.kv_unified_per_slot, params.fit_params_max_ctx);
+    } else if (ctx_pool_auto_sized) {
         params.n_ctx = params.n_parallel * params.kv_unified_per_slot;
         SRV_INF("--kv-unified-per-slot: sizing KV pool to n_parallel * kv_unified_per_slot = %d * %d = %d\n", params.n_parallel,
                 params.kv_unified_per_slot, params.n_ctx);
