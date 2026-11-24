@@ -189,6 +189,17 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // cache namespace (request field cache_ns, e.g. one per user): cached prompts of another namespace are only
+    // reused for the first n_public tokens (the shared system prompt)
+    std::string cache_ns;
+    int32_t     n_public = 0;
+
+    // scheduling: when the task first had to wait, whether its prompt is cached in VRAM/RAM, and whether it
+    // was taken from the deferred queue
+    int64_t t_queued      = 0;
+    bool    quick_resume  = false;
+    bool    from_deferred = false;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
@@ -621,6 +632,20 @@ struct server_task_result_metrics : server_task_result {
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
 
+    // KV tiers
+    int64_t  kv_cells_used   = -1;
+    int64_t  kv_cells_total  = 0;
+    int      n_paused_slots  = 0;
+    size_t   ram_cache_bytes = 0;
+    size_t   ram_cache_n     = 0;
+    size_t   disk_cache_bytes = 0;
+    size_t   disk_cache_n    = 0;
+    uint64_t disk_saved      = 0;
+    uint64_t disk_loaded     = 0;
+    uint64_t disk_expired    = 0;
+    uint64_t disk_evicted    = 0;
+    uint64_t n_starved       = 0; // waiting tasks moved ahead of quick resumes by --defer-max-wait
+
     server_metrics metrics;
 
     virtual json to_json() override;
@@ -695,9 +720,13 @@ struct server_prompt {
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
+    // cache namespace of the request that computed these tokens (cache_ns, e.g. one per user)
+    std::string ns;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        ns.clear();
     }
 
     int n_tokens() const {
@@ -708,6 +737,7 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            ns,
         };
     }
 };
@@ -725,6 +755,8 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    int64_t t_last = 0; // server_kv_now_ms() of the last use
+
     size_t size() const {
         size_t res = data.size();
 
@@ -735,6 +767,8 @@ struct server_prompt_cache_state {
         return res;
     }
 };
+
+struct server_kv_disk;
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
@@ -750,15 +784,42 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // next tier: entries evicted from RAM are written here instead of being dropped (optional)
+    std::shared_ptr<server_kv_disk> disk;
+
+    // entries unused for longer are deleted (0 = never)
+    int64_t ttl_ms = 0;
+
+    // per-namespace limit in bytes (0 = none)
+    size_t limit_ns = 0;
+
+    // where the last load() found its state: 0 = nothing better than the slot, 1 = RAM, 2 = disk
+    int last_hit = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // only entries of the same namespace are used; the slot's own prompt counts up to n_public tokens if it
+    // belongs to another namespace
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::string & ns, int32_t n_public,
+              llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+    // deletes entries unused for longer than ttl_ms (RAM and disk)
+    void expire(int64_t now_ms);
+
+    // moves every RAM entry to the disk tier (before the server sleeps)
+    void spill_all();
+
+private:
+    // drops the oldest RAM entry, writing it to the disk tier first
+    void evict_front();
+
+    void enforce_ns_limit(const std::string & ns);
 };
 
 // used exclusively by router mode

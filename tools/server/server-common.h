@@ -544,6 +544,19 @@ struct server_metrics {
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;
 
+    // KV tiers and scheduling (Mosaic serving)
+    uint64_t n_kv_paused     = 0; // replies paused because the KV pool was full
+    uint64_t n_kv_resumed    = 0;
+    uint64_t n_kv_wait       = 0; // tasks that waited for KV room
+    uint64_t n_tier_vram     = 0; // prompts that reused tokens already in their slot
+    uint64_t n_tier_ram      = 0; // ... restored from the RAM cache
+    uint64_t n_tier_disk     = 0; // ... restored from the disk cache
+    uint64_t n_tier_miss     = 0; // ... computed from scratch
+    uint64_t n_idle_evicted  = 0; // idle slots moved to RAM to make room
+    uint64_t n_cache_expired = 0; // VRAM slots cleared by the ttl (RAM and disk are counted by the tiers)
+    uint64_t n_wake          = 0;
+    double   t_wake_last     = 0; // seconds
+
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model

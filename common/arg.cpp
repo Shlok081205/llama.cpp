@@ -1693,6 +1693,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk"}, "PATH",
+        "directory for the disk tier of the prompt cache: entries evicted from RAM are written here and read back on a match (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_dir = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-mib"}, "N",
+        string_format("size limit of the disk tier in MiB, oldest entries are deleted first (default: %d)", params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ttl"}, "SECONDS",
+        string_format("delete cached prompts (VRAM slots, RAM, disk) unused for this long, 0 = never (default: %d)", params.cache_ttl),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value: --cache-ttl must be >= 0");
+            }
+            params.cache_ttl = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_TTL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ns-mib"}, "N",
+        string_format("limit per cache namespace (request field cache_ns, e.g. one per user) in MiB, applied to the RAM and to the disk tier, 0 = none (default: %d)", params.cache_ns_mib),
+        [](common_params & params, int value) {
+            params.cache_ns_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_NS_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-admit"},
+        {"--no-kv-admit"},
+        string_format("with a unified KV cache, start a task only when the pool has room for it and pause the newest reply when the pool runs out (default: %s)", params.kv_admit ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_admit = value;
+        }
+    ).set_env("LLAMA_ARG_KV_ADMIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-admit-reserve"}, "N",
+        string_format("tokens kept free for each admitted task (default: %d)", params.kv_admit_reserve),
+        [](common_params & params, int value) {
+            params.kv_admit_reserve = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_KV_ADMIT_RESERVE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--defer-max-wait"}, "SECONDS",
+        string_format("a waiting task older than this goes first, before quick resumes (default: %d)", params.defer_max_wait),
+        [](common_params & params, int value) {
+            params.defer_max_wait = std::max(1, value);
+        }
+    ).set_env("LLAMA_ARG_DEFER_MAX_WAIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

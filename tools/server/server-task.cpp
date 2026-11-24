@@ -1,4 +1,5 @@
 #include "server-task.h"
+#include "server-kv-disk.h"
 
 #include "build-info.h"
 #include "server-chat.h"
@@ -1596,6 +1597,62 @@ std::string server_task_result_metrics::to_metrics() {
             "Largest observed sequence length (prompt + generation)",
             (double) metrics.n_tokens_max
         }, {
+            "kv_paused_total",
+            "Replies paused because the KV pool was full",
+            (double) metrics.n_kv_paused
+        }, {
+            "kv_resumed_total",
+            "Paused replies resumed",
+            (double) metrics.n_kv_resumed
+        }, {
+            "kv_wait_total",
+            "Requests that waited for room in the KV pool",
+            (double) metrics.n_kv_wait
+        }, {
+            "cache_tier_vram_total",
+            "Prompts that reused tokens still in their slot",
+            (double) metrics.n_tier_vram
+        }, {
+            "cache_tier_ram_total",
+            "Prompts restored from the RAM cache",
+            (double) metrics.n_tier_ram
+        }, {
+            "cache_tier_disk_total",
+            "Prompts restored from the disk cache",
+            (double) metrics.n_tier_disk
+        }, {
+            "cache_tier_miss_total",
+            "Prompts computed without any cached tokens",
+            (double) metrics.n_tier_miss
+        }, {
+            "cache_idle_evicted_total",
+            "Idle slots moved to the RAM cache to make room",
+            (double) metrics.n_idle_evicted
+        }, {
+            "cache_expired_total",
+            "Cached prompts deleted by the ttl (VRAM slots and disk)",
+            (double) (metrics.n_cache_expired + disk_expired)
+        }, {
+            "cache_disk_saved_total",
+            "Prompt cache entries written to disk",
+            (double) disk_saved
+        }, {
+            "cache_disk_loaded_total",
+            "Prompt cache entries read back from disk",
+            (double) disk_loaded
+        }, {
+            "cache_disk_evicted_total",
+            "Disk cache entries deleted to stay under the size limits",
+            (double) disk_evicted
+        }, {
+            "queue_starved_total",
+            "Waiting requests moved ahead after --defer-max-wait",
+            (double) n_starved
+        }, {
+            "wake_total",
+            "Times the server reloaded the model after sleeping",
+            (double) metrics.n_wake
+        }, {
             "spec_decode_num_draft_tokens_total",
             "Speculative: Total draft tokens generated",
             (double) metrics.n_draft_tokens
@@ -1627,6 +1684,38 @@ std::string server_task_result_metrics::to_metrics() {
             "requests_deferred",
             "Number of requests deferred",
             (double) n_tasks_deferred
+        }, {
+            "kv_cells_used",
+            "Used cells of the KV pool (-1 if unknown)",
+            (double) kv_cells_used
+        }, {
+            "kv_cells_total",
+            "Size of the KV pool in cells",
+            (double) kv_cells_total
+        }, {
+            "requests_paused",
+            "Replies paused for lack of KV room",
+            (double) n_paused_slots
+        }, {
+            "cache_ram_bytes",
+            "Size of the RAM prompt cache",
+            (double) ram_cache_bytes
+        }, {
+            "cache_ram_entries",
+            "Entries in the RAM prompt cache",
+            (double) ram_cache_n
+        }, {
+            "cache_disk_bytes",
+            "Size of the disk prompt cache",
+            (double) disk_cache_bytes
+        }, {
+            "cache_disk_entries",
+            "Entries in the disk prompt cache",
+            (double) disk_cache_n
+        }, {
+            "wake_seconds_last",
+            "Time the last wake-up took to reload the model",
+            metrics.t_wake_last
         }, {
             "n_busy_slots_per_decode",
             "Average number of busy slots per llama_decode() call",
@@ -1753,9 +1842,70 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
+void server_prompt_cache::evict_front() {
+    if (states.empty()) {
+        return;
+    }
+    if (disk) {
+        disk->save(states.front(), states.front().t_last);
+    }
+    states.pop_front();
+}
+
+void server_prompt_cache::enforce_ns_limit(const std::string & ns) {
+    if (limit_ns == 0) {
+        return;
+    }
+    size_t ns_size = 0;
+    for (const auto & st : states) {
+        if (st.prompt.ns == ns) {
+            ns_size += st.size();
+        }
+    }
+    // over the user's share of RAM: the oldest entries of that user move to the disk tier (which has its own limit)
+    for (auto it = states.begin(); it != states.end() && ns_size > limit_ns;) {
+        if (it->prompt.ns == ns) {
+            ns_size -= it->size();
+            if (disk) {
+                disk->save(*it, it->t_last);
+            }
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void server_prompt_cache::expire(int64_t now_ms) {
+    if (ttl_ms > 0) {
+        for (auto it = states.begin(); it != states.end();) {
+            if (now_ms - it->t_last > ttl_ms) {
+                it = states.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (disk) {
+        disk->expire(now_ms);
+    }
+}
+
+void server_prompt_cache::spill_all() {
+    if (!disk) {
+        return;
+    }
+    while (!states.empty()) {
+        evict_front();
+    }
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->prompt.ns != prompt.ns) {
+            continue;
+        }
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size()) {
@@ -1779,8 +1929,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
+    // remove any cached prompts of the same namespace that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
+        if (it->prompt.ns != prompt.ns) {
+            ++it;
+            continue;
+        }
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size()) {
@@ -1795,10 +1949,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+            SRV_DBG(" - making room for prompt cache entry, moving oldest entry to the next tier (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 
@@ -1825,18 +1979,32 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
+            /*.ns          =*/ prompt.ns,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
+        /*.t_last =*/ server_kv_now_ms(),
     });
 
-    return &states.back();
+    auto * res = &states.back();
+
+    enforce_ns_limit(prompt.ns);
+
+    // the new entry itself may have been dropped by the namespace limit
+    return (!states.empty() && &states.back() == res) ? res : nullptr;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::string & ns, int32_t n_public,
+                               llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    last_hit = 0;
+
     int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    if (prompt.ns != ns) {
+        // another user's tokens: only the shared system prompt is reusable
+        lcp_best = std::min(lcp_best, std::max(0, n_public));
+    }
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
     float f_sim_best  = float(lcp_best) / tokens_new.size();
@@ -1845,8 +2013,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     auto it_best = states.end();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    // find the most similar cached prompt of the same namespace, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->prompt.ns != ns) {
+            continue;
+        }
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
@@ -1868,8 +2039,40 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // the disk tier, if it holds a better match than RAM
+    if (disk) {
+        int lcp_disk = 0;
+        auto it_disk = disk->find(ns, tokens_new, f_keep_best, f_sim_best, lcp_disk);
+        if (it_disk != disk->entries.end()) {
+            server_prompt_cache_state st;
+            if (!disk->read(*it_disk, st)) {
+                SRV_WRN("failed to read '%s', deleting it\n", it_disk->path.c_str());
+                disk->erase(it_disk);
+            } else {
+                const size_t size = st.data.main.size();
+                const size_t n = llama_state_seq_set_data_ext(ctx_tgt, st.data.main.data(), size, id_slot, 0);
+                bool ok = n == size;
+                if (ok && !st.data.drft.empty()) {
+                    ok = ctx_dft && llama_state_seq_set_data_ext(ctx_dft, st.data.drft.data(), st.data.drft.size(), id_slot, 0) == st.data.drft.size();
+                }
+                // the entry is in VRAM now, it comes back to RAM or disk when the slot is reused
+                disk->erase(it_disk);
+                if (!ok) {
+                    SRV_WRN("failed to restore a disk cache entry of %zu bytes\n", size);
+                    return false;
+                }
+                disk->n_loaded++;
+                last_hit = 2;
+                SRV_DBG("restored %d tokens of namespace '%s' from disk (lcp = %d)\n", st.prompt.n_tokens(), ns.c_str(), lcp_disk);
+                prompt = std::move(st.prompt);
+                return true;
+            }
+        }
+    }
+
     if (it_best != states.end()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        last_hit = 1;
 
         {
             auto & data = it_best->data.main;
@@ -1923,9 +2126,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            SRV_DBG(" - cache size limit reached, moving oldest entry to the next tier (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 
@@ -1937,10 +2140,10 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
+            SRV_DBG(" - cache token limit (%zu, est: %zu) reached, moving oldest entry to the next tier (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            evict_front();
         }
     }
 

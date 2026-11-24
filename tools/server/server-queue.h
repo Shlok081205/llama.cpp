@@ -21,6 +21,10 @@ private:
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
+    // deferred tasks waiting longer than this go first (--defer-max-wait)
+    int64_t defer_max_wait_ms = 30000;
+    uint64_t n_starved = 0;
+
     // queues
     std::deque<server_task> queue_tasks;
     std::deque<server_task> queue_tasks_deferred;
@@ -63,7 +67,8 @@ public:
     int get_new_id();
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
+    // order: a task that uses the specified slot, then a task waiting longer than defer_max_wait_ms, then a quick
+    // resume (prompt cached in VRAM/RAM), then the task that has waited longest
     void pop_deferred_task(int id_slot);
 
     // if sleeping, request exiting sleep state and wait until it is done
@@ -112,6 +117,16 @@ public:
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
+    }
+
+    uint64_t get_n_starved() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return n_starved;
+    }
+
+    void set_defer_max_wait_ms(int64_t ms) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        defer_max_wait_ms = ms;
     }
 
     //

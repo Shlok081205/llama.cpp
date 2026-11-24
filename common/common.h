@@ -659,6 +659,15 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
+    // KV tiers below the RAM prompt cache (Mosaic serving)
+    std::string cache_disk_dir  = "";    // prompt cache entries evicted from RAM are written here; empty = off
+    int32_t cache_disk_mib      = 20480; // total size limit of the disk tier
+    int32_t cache_ttl           = 0;     // seconds without use after which a cached prompt is deleted (0 = never)
+    int32_t cache_ns_mib        = 0;     // per-namespace (user) limit of the RAM and of the disk tier (0 = none)
+    bool    kv_admit            = true;  // unified KV: start a task only when the pool has room, pause replies under pressure
+    int32_t kv_admit_reserve    = 64;    // tokens kept free per admitted task
+    int32_t defer_max_wait      = 30;    // seconds after which a waiting task goes first regardless of priority
+
     // llama-connect params
     bool        server_connect      = false;
     std::string server_connect_code = "";
