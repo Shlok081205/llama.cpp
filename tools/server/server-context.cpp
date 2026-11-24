@@ -5990,7 +5990,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.cache_ns = json_value(data, "cache_ns", std::string());
             if (data.contains("cache_public_tokens") && data.at("cache_public_tokens").is_array()) {
                 const auto & pub = data.at("cache_public_tokens");
-                const auto & tok = task.tokens.get_tokens();
+                const auto & tok = task.tokens;
                 int32_t n = 0;
                 while (n < (int32_t) pub.size() && n < (int32_t) tok.size() && pub[n].is_number_integer() &&
                        pub[n].get<llama_token>() == tok[n] && tok[n] != LLAMA_TOKEN_NULL) {

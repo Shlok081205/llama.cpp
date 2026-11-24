@@ -81,6 +81,15 @@ bool read_header(reader & r, uint64_t fingerprint, server_kv_disk::entry & e) {
     return n_tokens == 0 || r.raw(e.tokens.data(), n_tokens * sizeof(llama_token));
 }
 
+// the token ids, media positions as LLAMA_TOKEN_NULL (get_tokens() is only allowed for text-only contexts)
+llama_tokens token_ids(const server_tokens & t) {
+    llama_tokens res(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        res[i] = t[i];
+    }
+    return res;
+}
+
 size_t common_prefix(const llama_tokens & a, const llama_tokens & b) {
     const size_t n = std::min(a.size(), b.size());
     size_t i = 0;
@@ -137,7 +146,7 @@ void server_kv_disk::scan() {
 }
 
 bool server_kv_disk::save(const server_prompt_cache_state & state, int64_t t_last) {
-    const auto & tokens = state.prompt.tokens.get_tokens();
+    const llama_tokens tokens = token_ids(state.prompt.tokens);
     if (tokens.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
         return false; // media chunks are not stored on disk
     }
@@ -237,7 +246,7 @@ void server_kv_disk::enforce_limits(const std::string & ns) {
 }
 
 std::list<server_kv_disk::entry>::iterator server_kv_disk::find(const std::string & ns, const server_tokens & tokens, float f_keep_best, float f_sim_best, int & lcp_out) {
-    const auto & tok = tokens.get_tokens();
+    const llama_tokens tok = token_ids(tokens);
     auto best = entries.end();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->ns != ns || it->tokens.empty() || tok.empty()) {
