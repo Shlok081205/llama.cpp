@@ -1901,6 +1901,31 @@ private:
             return;
         }
 
+        // idle chats in a unified pool slow every running reply down (attention reads the whole used range of the
+        // pool), so while replies run, a chat idle for --kv-idle-vram seconds moves to the RAM tier (one per step)
+        if (params_base.kv_idle_vram >= 0) {
+            const int64_t idle_us = 1000000ll * params_base.kv_idle_vram;
+            server_slot * oldest = nullptr;
+            bool running = false;
+            for (auto & slot : slots) {
+                if (slot.is_processing() && !slot.paused) {
+                    running = true;
+                } else if (!slot.is_processing() && !slot.paused && slot.prompt.n_tokens() > 0 && slot.t_last_used > 0 &&
+                           ggml_time_us() - slot.t_last_used >= idle_us &&
+                           (oldest == nullptr || slot.t_last_used < oldest->t_last_used)) {
+                    oldest = &slot;
+                }
+            }
+            if (running && oldest != nullptr) {
+                if (prompt_cache && oldest->prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+                SLT_INF(*oldest, "moved %d idle tokens to the RAM cache (others are generating)\n", oldest->prompt.n_tokens());
+                oldest->prompt_clear();
+                metrics.n_idle_evicted++;
+            }
+        }
+
         // cells needed by this step
         int64_t need = 0;
         int n_active = 0;

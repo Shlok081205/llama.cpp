@@ -1739,6 +1739,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_ADMIT_RESERVE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--kv-idle-vram"}, "SECONDS",
+        string_format("with --kv-admit, an idle slot moves its cache to the RAM tier after this many seconds while other replies "
+            "are generating: in a unified pool every reply's attention reads the whole used range, so idle chats slow the others "
+            "down; -1 = keep them until their room is needed (default: %d)", params.kv_idle_vram),
+        [](common_params & params, int value) {
+            params.kv_idle_vram = std::max(-1, value);
+        }
+    ).set_env("LLAMA_ARG_KV_IDLE_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--defer-max-wait"}, "SECONDS",
         string_format("a waiting task older than this goes first, before quick resumes (default: %d)", params.defer_max_wait),
         [](common_params & params, int value) {

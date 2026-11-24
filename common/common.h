@@ -667,6 +667,7 @@ struct common_params {
     int32_t cache_ns_mib        = 0;     // per-namespace (user) limit of the RAM and of the disk tier (0 = none)
     bool    kv_admit            = true;  // unified KV: start a task only when the pool has room, pause replies under pressure
     int32_t kv_admit_reserve    = 64;    // tokens kept free per admitted task
+    int32_t kv_idle_vram        = 5;     // seconds an idle slot keeps its cache in VRAM while other replies run (-1 = until its room is needed)
     int32_t defer_max_wait      = 30;    // seconds after which a waiting task goes first regardless of priority
 
     // llama-connect params
