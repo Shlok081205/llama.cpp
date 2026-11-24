@@ -727,6 +727,19 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
     return cells.seq_pos_min(seq_id);
 }
 
+int64_t llama_kv_cache::n_used() const {
+    if (other) {
+        return other->n_used();
+    }
+
+    int64_t res = 0;
+    for (const auto & cells : v_cells) {
+        res += cells.get_used();
+    }
+
+    return res;
+}
+
 llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {

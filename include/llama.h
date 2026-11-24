@@ -811,6 +811,9 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Returns the number of used KV cells (shared cells counted once), or -1 if the memory type does not track it
+    LLAMA_API int64_t llama_memory_n_used(llama_memory_t mem);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
