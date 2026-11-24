@@ -30,6 +30,33 @@ static std::vector<uint8_t> read_bin(const char * path) {
     return buf;
 }
 
+// MOSAIC_KV_TYPE_K / MOSAIC_KV_TYPE_V (e.g. f16, q8_0, q5_1): KV-cache type for cache-quantization tests.
+// Unset keeps the default f16 cache, so existing scores do not change.
+static void apply_kv_env(llama_context_params & c) {
+    auto parse = [](const char * name, ggml_type & out) {
+        const char * v = std::getenv(name);
+        if (!v || !*v) {
+            return;
+        }
+        for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+            const char * n = ggml_type_name((ggml_type) t);
+            if (n && std::strcmp(n, v) == 0) {
+                out = (ggml_type) t;
+                return;
+            }
+        }
+        std::fprintf(stderr, "unknown %s=%s\n", name, v);
+        std::exit(2);
+    };
+    const bool set = std::getenv("MOSAIC_KV_TYPE_K") || std::getenv("MOSAIC_KV_TYPE_V");
+    parse("MOSAIC_KV_TYPE_K", c.type_k);
+    parse("MOSAIC_KV_TYPE_V", c.type_v);
+    if (set) {
+        // a quantized V cache needs flash attention; use it for f16 too so the runs compare like for like
+        c.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+}
+
 static void write_bin(const char * path, const void * data, size_t nbytes) {
     std::ofstream f(path, std::ios::binary);
     if (!f) {
@@ -179,6 +206,7 @@ static int cmd_llama_logits(int argc, char ** argv) {
     cparams.n_ctx    = std::max<uint32_t>(512, (uint32_t) tokens.size() + 64);
     cparams.n_batch  = std::max<uint32_t>(64,  (uint32_t) tokens.size());
     cparams.n_ubatch = cparams.n_batch;
+    apply_kv_env(cparams);
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -310,6 +338,7 @@ static int cmd_llama_score(int argc, char ** argv) {
     cparams.n_ctx         = (uint32_t) std::max<int32_t>(1024, max_seq_len + 64);
     cparams.n_batch       = (uint32_t) batch_cap;
     cparams.n_ubatch      = (uint32_t) batch_cap;
+    apply_kv_env(cparams);
     cparams.n_outputs_max = (uint32_t) batch_cap;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
@@ -470,6 +499,7 @@ static int cmd_llama_topk(int argc, char ** argv) {
     cparams.n_ctx         = (uint32_t) std::max<int32_t>(1024, max_seq_len + 64);
     cparams.n_batch       = (uint32_t) batch_cap;
     cparams.n_ubatch      = (uint32_t) batch_cap;
+    apply_kv_env(cparams);
     cparams.n_outputs_max = (uint32_t) batch_cap;
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -580,6 +610,7 @@ static int cmd_llama_selftopk(int argc, char ** argv) {
     cparams.n_ctx         = (uint32_t) std::max<int32_t>(1024, max_seq_len + 64);
     cparams.n_batch       = (uint32_t) batch_cap;
     cparams.n_ubatch      = (uint32_t) batch_cap;
+    apply_kv_env(cparams);
     cparams.n_outputs_max = (uint32_t) batch_cap;
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
