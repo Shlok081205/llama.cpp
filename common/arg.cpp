@@ -1724,6 +1724,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_NS_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-public-mib"}, "N",
+        string_format("RAM in MiB for shared system prompts: the cache state after the first system message of a request with cache_ns is kept and reused by every namespace, 0 = off (default: %d)", params.cache_public_mib),
+        [](common_params & params, int value) {
+            params.cache_public_mib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_PUBLIC_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--kv-admit"},
         {"--no-kv-admit"},
         string_format("with a unified KV cache, start a task only when the pool has room for it and pause the newest reply when the pool runs out (default: %s)", params.kv_admit ? "enabled" : "disabled"),
@@ -1741,8 +1748,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-idle-vram"}, "SECONDS",
         string_format("with --kv-admit, an idle slot moves its cache to the RAM tier after this many seconds while other replies "
-            "are generating: in a unified pool every reply's attention reads the whole used range, so idle chats slow the others "
-            "down; -1 = keep them until their room is needed (default: %d)", params.kv_idle_vram),
+            "are generating; -1 = keep it until its room is needed. Flash attention over K/V rows reads only the cells of each "
+            "reply, so idle chats cost memory but no speed; without it every reply reads the whole pool and a few seconds "
+            "is better (default: %d)", params.kv_idle_vram),
         [](common_params & params, int value) {
             params.kv_idle_vram = std::max(-1, value);
         }

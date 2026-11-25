@@ -1621,6 +1621,14 @@ std::string server_task_result_metrics::to_metrics() {
             "Prompts restored from the disk cache",
             (double) metrics.n_tier_disk
         }, {
+            "cache_tier_public_total",
+            "Prompts started from a shared system prompt",
+            (double) metrics.n_tier_public
+        }, {
+            "cache_public_saved_total",
+            "Shared system prompts captured",
+            (double) metrics.n_public_saved
+        }, {
             "cache_tier_miss_total",
             "Prompts computed without any cached tokens",
             (double) metrics.n_tier_miss
@@ -1878,16 +1886,48 @@ void server_prompt_cache::enforce_ns_limit(const std::string & ns) {
 
 void server_prompt_cache::expire(int64_t now_ms) {
     if (ttl_ms > 0) {
-        for (auto it = states.begin(); it != states.end();) {
-            if (now_ms - it->t_last > ttl_ms) {
-                it = states.erase(it);
-            } else {
-                ++it;
+        for (auto * list : { &states, &pub }) {
+            for (auto it = list->begin(); it != list->end();) {
+                if (now_ms - it->t_last > ttl_ms) {
+                    it = list->erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
     }
     if (disk) {
         disk->expire(now_ms);
+    }
+}
+
+bool server_prompt_cache::pub_has(const server_tokens & tokens, int32_t n) const {
+    for (const auto & st : pub) {
+        if (st.prompt.n_tokens() == n && st.prompt.tokens.get_common_prefix(tokens) == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void server_prompt_cache::pub_add(server_prompt_cache_state && st) {
+    if (limit_pub == 0 || st.size() > limit_pub || pub_has(st.prompt.tokens, st.prompt.n_tokens())) {
+        return;
+    }
+    pub.push_back(std::move(st));
+    size_t total = 0;
+    for (const auto & cur : pub) {
+        total += cur.size();
+    }
+    while (total > limit_pub && pub.size() > 1) {
+        auto lru = pub.begin();
+        for (auto it = pub.begin(); it != pub.end(); ++it) {
+            if (it->t_last < lru->t_last) {
+                lru = it;
+            }
+        }
+        total -= lru->size();
+        pub.erase(lru);
     }
 }
 
@@ -2118,6 +2158,34 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         prompt = std::move(it_best->prompt);
 
         states.erase(it_best);
+
+        return true;
+    }
+
+    // a new chat of this namespace: start from the shared system prompt if it beats what the slot holds
+    auto it_pub = pub.end();
+    for (auto it = pub.begin(); it != pub.end(); ++it) {
+        const int n = it->prompt.n_tokens();
+        if (n <= n_public && n > lcp_best && it->prompt.tokens.get_common_prefix(tokens_new) == n &&
+            (it_pub == pub.end() || n > it_pub->prompt.n_tokens())) {
+            it_pub = it;
+        }
+    }
+    if (it_pub != pub.end()) {
+        // the entry stays for the next namespace, so restore from a copy of the data
+        const auto & data = it_pub->data;
+        bool ok = llama_state_seq_set_data_ext(ctx_tgt, data.main.data(), data.main.size(), id_slot, 0) == data.main.size();
+        if (ok && !data.drft.empty()) {
+            ok = ctx_dft && llama_state_seq_set_data_ext(ctx_dft, data.drft.data(), data.drft.size(), id_slot, 0) == data.drft.size();
+        }
+        if (!ok) {
+            SRV_WRN("failed to restore a shared system prompt of %zu bytes\n", data.size());
+            return false;
+        }
+        it_pub->t_last = server_kv_now_ms();
+        last_hit = 3;
+        SRV_DBG("restored a shared system prompt of %d tokens for namespace '%s'\n", it_pub->prompt.n_tokens(), ns.c_str());
+        prompt = it_pub->prompt.clone();
     }
 
     return true;

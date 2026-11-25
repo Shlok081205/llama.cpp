@@ -355,6 +355,9 @@ struct server_slot {
     // where get_available_slot() found the cached prompt: 0 = the slot itself or nothing, 1 = RAM, 2 = disk
     int cache_tier = 0;
 
+    // stop the prompt batch at the end of the shared system prompt and save the state there
+    bool pub_capture = false;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -1723,6 +1726,7 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->ttl_ms   = 1000ll * params_base.cache_ttl;
             prompt_cache->limit_ns = 1024ull * 1024ull * std::max(0, params_base.cache_ns_mib);
+            prompt_cache->limit_pub = 1024ull * 1024ull * std::max(0, params_base.cache_public_mib);
 
             if (!params_base.cache_disk_dir.empty()) {
                 if (!kv_disk) {
@@ -1901,8 +1905,8 @@ private:
             return;
         }
 
-        // idle chats in a unified pool slow every running reply down (attention reads the whole used range of the
-        // pool), so while replies run, a chat idle for --kv-idle-vram seconds moves to the RAM tier (one per step)
+        // without flash attention over K/V rows every reply reads the whole used range of a unified pool, so idle
+        // chats slow the others down: while replies run, a chat idle for --kv-idle-vram seconds moves to RAM (one per step)
         if (params_base.kv_idle_vram >= 0) {
             const int64_t idle_us = 1000000ll * params_base.kv_idle_vram;
             server_slot * oldest = nullptr;
@@ -2305,6 +2309,32 @@ private:
         }
 
         return ret;
+    }
+
+    // saves the slot's state (exactly the shared system prompt) as a shared prompt cache entry
+    void pub_capture(server_slot & slot) {
+        const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.id, 0);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, 0) : 0;
+        if (size_tgt + size_dft > prompt_cache->limit_pub) {
+            return;
+        }
+        server_prompt_cache_state st;
+        try {
+            st.data.main.resize(size_tgt);
+            st.data.drft.resize(size_dft);
+        } catch (const std::bad_alloc &) {
+            return;
+        }
+        if (llama_state_seq_get_data_ext(ctx_tgt, st.data.main.data(), size_tgt, slot.id, 0) != size_tgt ||
+            (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, st.data.drft.data(), size_dft, slot.id, 0) != size_dft)) {
+            SLT_WRN(slot, "%s", "failed to save the shared system prompt\n");
+            return;
+        }
+        st.prompt.tokens = slot.prompt.tokens.clone();
+        st.t_last = server_kv_now_ms();
+        SLT_INF(slot, "saved a shared system prompt of %d tokens (%.3f MiB)\n", slot.prompt.n_tokens(), st.size() / (1024.0 * 1024.0));
+        prompt_cache->pub_add(std::move(st));
+        metrics.n_public_saved++;
     }
 
     // prefix sharing: take the longest computed prefix of `input` held by another slot, if it beats
@@ -4869,6 +4899,8 @@ private:
 
                         if (n_past == 0) {
                             metrics.n_tier_miss++;
+                        } else if (slot.cache_tier == 3) {
+                            metrics.n_tier_public++;
                         } else if (slot.cache_tier == 2) {
                             metrics.n_tier_disk++;
                         } else if (slot.cache_tier == 1) {
@@ -4882,6 +4914,10 @@ private:
 
                         // from here on the slot's tokens belong to this request's namespace
                         slot.prompt.ns = slot.task->cache_ns;
+
+                        slot.pub_capture = prompt_cache && prompt_cache->limit_pub > 0 && !slot.task->cache_ns.empty() &&
+                            slot.task->n_public >= 32 && n_past < slot.task->n_public && slot.task->n_public < slot.task->n_tokens() &&
+                            !prompt_cache->pub_has(input_tokens, slot.task->n_public);
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5017,6 +5053,14 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // the batch before this one ended at the shared system prompt
+                    bool pub_captured = false;
+                    if (slot.pub_capture && slot.prompt.n_tokens() == slot.task->n_public) {
+                        slot.pub_capture = false;
+                        pub_capture(slot);
+                        pub_captured = true;
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_limit) {
                         // get next token to process
@@ -5027,6 +5071,10 @@ private:
 
                         // stop at the end of the shared prefix, the children are started from this state
                         if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                            break;
+                        }
+
+                        if (slot.pub_capture && slot.prompt.n_tokens() == slot.task->n_public) {
                             break;
                         }
 
@@ -5086,6 +5134,11 @@ private:
                                 break;
                             }
                         }
+                    }
+
+                    // the shared entry already holds the state at this point, a checkpoint would store it again
+                    if (pub_captured) {
+                        do_checkpoint = false;
                     }
 
                     // the number of tokens added to the batch for the current slot
@@ -5896,8 +5949,8 @@ void server_context::set_state_callback(server_state_callback_t callback) {
 // server_routes
 //
 
-// tokens of the part of a chat prompt that every user shares: the leading system messages and the tools, rendered
-// by the chat template. Requests with a cache_ns reuse another namespace's cache only up to this prefix. Text that
+// tokens of the part of a chat prompt that every user shares: the first system message and the tools, rendered
+// by the chat template. Later system messages (e.g. a user's own instructions) stay private. Requests with a cache_ns reuse another namespace's cache only up to this prefix. Text that
 // would tokenize to special tokens could imitate another user's turn, so it disables the sharing.
 static json chat_public_prefix_tokens(const llama_vocab * vocab, const json & body, const server_chat_params & chat_params) {
     if (!body.contains("messages") || !body.at("messages").is_array()) {
@@ -5915,6 +5968,7 @@ static json chat_public_prefix_tokens(const llama_vocab * vocab, const json & bo
             return json::array();
         }
         msgs.push_back(m);
+        break;
     }
     if (msgs.empty()) {
         return json::array();

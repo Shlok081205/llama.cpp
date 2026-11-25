@@ -551,6 +551,8 @@ struct server_metrics {
     uint64_t n_tier_vram     = 0; // prompts that reused tokens already in their slot
     uint64_t n_tier_ram      = 0; // ... restored from the RAM cache
     uint64_t n_tier_disk     = 0; // ... restored from the disk cache
+    uint64_t n_tier_public   = 0; // ... started from a shared system prompt
+    uint64_t n_public_saved  = 0; // shared system prompts captured
     uint64_t n_tier_miss     = 0; // ... computed from scratch
     uint64_t n_idle_evicted  = 0; // idle slots moved to RAM to make room
     uint64_t n_cache_expired = 0; // VRAM slots cleared by the ttl (RAM and disk are counted by the tiers)

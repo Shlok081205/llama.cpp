@@ -793,8 +793,20 @@ struct server_prompt_cache {
     // per-namespace limit in bytes (0 = none)
     size_t limit_ns = 0;
 
-    // where the last load() found its state: 0 = nothing better than the slot, 1 = RAM, 2 = disk
+    // where the last load() found its state: 0 = nothing better than the slot, 1 = RAM, 2 = disk, 3 = shared system prompt
     int last_hit = 0;
+
+    // shared system prompts: the state after the public prefix of a prompt (namespace ""), used by every namespace
+    std::list<server_prompt_cache_state> pub;
+
+    // in bytes, 0 = no shared system prompts
+    size_t limit_pub = 0;
+
+    // true if a shared entry holds exactly the first n tokens of `tokens`
+    bool pub_has(const server_tokens & tokens, int32_t n) const;
+
+    // adds a shared entry, dropping the least recently used ones over limit_pub
+    void pub_add(server_prompt_cache_state && st);
 
     size_t size() const;
 
