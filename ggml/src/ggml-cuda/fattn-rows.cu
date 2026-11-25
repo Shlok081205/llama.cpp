@@ -3,14 +3,15 @@
 
 // convert only the rows named in kv_rows, each to the same row of the f16 buffer
 // rows shared by several lists are written more than once with the same values, other rows are never read
+// padding entries read row 0 under a -inf mask, so row 0 is always converted (block n_rows): stale f16 memory there can be NaN, and NaN*0 is NaN
 
 #define FATTN_ROWS_BLOCK_SIZE 64
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static __global__ void k_fattn_rows_to_f16(
-        const char * __restrict__ src, half * __restrict__ dst, const int32_t * __restrict__ rows,
+        const char * __restrict__ src, half * __restrict__ dst, const int32_t * __restrict__ rows, const int64_t n_rows,
         const int64_t ne0, const int64_t ne1, const size_t nb1, const size_t nb2) {
-    const int32_t r = rows[blockIdx.x];
+    const int32_t r = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
     if (r < 0 || r >= ne1) {
         return; // padding
     }
@@ -38,8 +39,8 @@ template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void fattn_rows_to_f16(
         const char * src, half * dst, const int32_t * rows, const int64_t n_rows,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const size_t nb1, const size_t nb2, cudaStream_t stream) {
-    const dim3 blocks(n_rows, ne2, 1);
-    k_fattn_rows_to_f16<qk, qr, dequantize_kernel><<<blocks, FATTN_ROWS_BLOCK_SIZE, 0, stream>>>(src, dst, rows, ne0, ne1, nb1, nb2);
+    const dim3 blocks(n_rows + 1, ne2, 1);
+    k_fattn_rows_to_f16<qk, qr, dequantize_kernel><<<blocks, FATTN_ROWS_BLOCK_SIZE, 0, stream>>>(src, dst, rows, n_rows, ne0, ne1, nb1, nb2);
 }
 
 bool ggml_cuda_fattn_rows_to_f16_supported(const ggml_type type) {
