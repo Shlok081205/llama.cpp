@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "vecdotq.cuh"
+#include "fattn-rows.cuh"
 
 #include <cstdint>
 
@@ -1090,7 +1091,14 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (kv_rows && ggml_cuda_fattn_rows_to_f16_supported(K->type) && K->ne[3] == 1) {
+            ggml_cuda_fattn_rows_to_f16(K_data, K->type, K_f16, (const int32_t *) kv_rows->data, ggml_nelements(kv_rows),
+                K->ne[0], K->ne[1], K->ne[2], nb11, nb12, main_stream);
+
+            nb11 = K->ne[0] * sizeof(half);
+            nb12 = K->ne[1] * nb11;
+            nb13 = K->ne[2] * nb12;
+        } else if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -1124,7 +1132,15 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
+            if (kv_rows && ggml_cuda_fattn_rows_to_f16_supported(V->type) && V->ne[3] == 1) {
+                ggml_cuda_fattn_rows_to_f16(V_data, V->type, V_f16, (const int32_t *) kv_rows->data, ggml_nelements(kv_rows),
+                    V->ne[0], V->ne[1], V->ne[2], nb21, nb22, main_stream);
+                V_data = (char *) V_f16;
+
+                nb21 = V->ne[0] * sizeof(half);
+                nb22 = V->ne[1] * nb21;
+                nb23 = V->ne[2] * nb22;
+            } else if (ggml_is_contiguously_allocated(V)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 V_data = (char *) V_f16;
