@@ -59,8 +59,8 @@ bool ggml_cuda_fattn_rows_to_f16_supported(const ggml_type type) {
 void ggml_cuda_fattn_rows_to_f16(
         const char * src, const ggml_type type, half * dst, const int32_t * rows, const int64_t n_rows,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const size_t nb1, const size_t nb2, cudaStream_t stream) {
-    if (n_rows == 0 || ne2 == 0) {
-        return;
+    if (ne2 == 0) {
+        return; // n_rows == 0 still runs one block per head: row 0 must be converted for the padding reads
     }
     switch (type) {
         case GGML_TYPE_Q4_0:
