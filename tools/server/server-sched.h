@@ -32,5 +32,5 @@ inline int32_t prompt_token_limit(int32_t n_batch, int32_t n_decode, int32_t bud
     if (budget <= 0 || n_decode <= 0) {
         return n_batch;
     }
-    return std::min(n_batch, n_decode + budget);
+    return (int32_t) std::min<int64_t>(n_batch, (int64_t) n_decode + budget); // no int32 overflow for a huge budget
 }

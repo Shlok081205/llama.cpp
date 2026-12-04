@@ -1703,6 +1703,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-disk-mib"}, "N",
         string_format("size limit of the disk tier in MiB, oldest entries are deleted first (default: %d)", params.cache_disk_mib),
         [](common_params & params, int value) {
+            if (value < 1) {
+                // a limit of 0 would mean "no limit" to the disk tier, the opposite of what 0 suggests
+                throw std::invalid_argument("invalid value: --cache-disk-mib must be >= 1 (leave --cache-disk unset to turn the disk tier off)");
+            }
             params.cache_disk_mib = value;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -1716,6 +1720,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ttl = value;
         }
     ).set_env("LLAMA_ARG_CACHE_TTL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ns-token"}, "SECRET",
+        "only requests with the header X-Cache-Ns-Token: SECRET may set cache_ns, cache_public_tokens and id_slot; others are served without a namespace (default: none = any request)",
+        [](common_params & params, const std::string & value) {
+            params.cache_ns_token = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_NS_TOKEN").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-ns-mib"}, "N",
         string_format("limit per cache namespace (request field cache_ns, e.g. one per user) in MiB, applied to the RAM and to the disk tier, 0 = none (default: %d)", params.cache_ns_mib),

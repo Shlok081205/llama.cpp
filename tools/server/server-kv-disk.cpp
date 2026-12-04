@@ -7,6 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
+#include <random>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -101,25 +104,106 @@ size_t common_prefix(const llama_tokens & a, const llama_tokens & b) {
 
 } // namespace
 
-server_kv_disk::server_kv_disk(const std::string & dir, size_t limit_size, size_t limit_ns, int64_t ttl_ms, uint64_t fingerprint)
-    : dir(dir), limit_size(limit_size), limit_ns(limit_ns), ttl_ms(ttl_ms), fingerprint(fingerprint) {
+// true for a cache file of ours: starts with the MKV1 magic (".mkv" is also a video extension)
+static bool is_kv_disk_file(const fs::path & p) {
+    std::ifstream ifs(p, std::ios::binary);
+    uint32_t magic = 0;
+    return ifs.read((char *) &magic, sizeof(magic)) && magic == KV_DISK_MAGIC;
+}
+
+// a temp file not touched for 10 minutes: its write was cut off (a live write keeps it fresh)
+static bool is_stale_tmp(const fs::path & p) {
+    if (p.extension() != ".tmp" || p.stem().extension() != KV_DISK_EXT) {
+        return false;
+    }
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    const auto t = fs::last_write_time(p, ec);
+    const auto now = fs::file_time_type::clock::now();
+    return !ec && t < now && now - t > std::chrono::minutes(10);
+}
+
+void server_kv_disk::prune(const std::string & root) {
+    // filesystem errors here (a peer deleting files, permissions) must not stop the server from starting
+    try {
+        // cache files of the older flat layout (directly in --cache-disk) can never be read again
+        size_t n_old = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path p = it->path();
+            std::error_code ec_f;
+            if (!fs::is_regular_file(p, ec_f)) {
+                continue;
+            }
+            if ((p.extension() == KV_DISK_EXT && is_kv_disk_file(p)) || is_stale_tmp(p)) {
+                n_old += fs::remove(p, ec_f) ? 1 : 0;
+            }
+        }
+        if (n_old > 0) {
+            SRV_INF("deleted %zu cache files of the older flat layout in '%s'\n", n_old, root.c_str());
+        }
+
+        // subdirectories of other models: deleted when nothing in them changed for a day (a swapped model's cache)
+        const std::string own = fs::path(dir).filename().string();
+        const auto now = fs::file_time_type::clock::now();
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path p = it->path();
+            const std::string name = p.filename().string();
+            std::error_code ec_dir, ec_sub;
+            if (!fs::is_directory(p, ec_dir) || name == own || name.size() != 16 || name.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                continue;
+            }
+            // the directory time changes when a file is added or removed, so a server that just started is never old
+            auto newest = fs::last_write_time(p, ec_dir);
+            for (fs::directory_iterator f(p, ec_sub), fend; !ec_sub && f != fend; f.increment(ec_sub)) {
+                std::error_code ec_f;
+                const auto t = fs::last_write_time(f->path(), ec_f);
+                if (!ec_f) {
+                    newest = std::max(newest, t);
+                }
+            }
+            if (!ec_dir && !ec_sub && newest < now && now - newest > std::chrono::hours(24)) {
+                const auto n = fs::remove_all(p, ec_sub);
+                SRV_INF("deleted the cache of another model or KV layout unused for a day: '%s' (%ju files)\n", p.string().c_str(), (uintmax_t) n);
+            }
+        }
+    } catch (const std::exception & e) {
+        SRV_WRN("cleanup of '%s' stopped: %s\n", root.c_str(), e.what());
+    }
+}
+
+server_kv_disk::server_kv_disk(const std::string & dir, size_t limit_size, size_t limit_ns, int64_t ttl_ms, uint64_t fingerprint)
+    : dir((fs::path(dir) / string_format("%016" PRIx64, fingerprint)).string()), limit_size(limit_size), limit_ns(limit_ns),
+      ttl_ms(ttl_ms), fingerprint(fingerprint) {
+    // one subdirectory per model and KV layout: servers of different models sharing --cache-disk no longer delete
+    // each other's files at startup; the random instance id keeps file names unique if two servers share a layout
+    instance = std::random_device{}() & 0xffffffu;
+    prune(dir);
+    std::error_code ec;
+    fs::create_directories(this->dir, ec);
     if (ec) {
-        SRV_WRN("cannot create the disk cache directory '%s': %s\n", dir.c_str(), ec.message().c_str());
+        SRV_WRN("cannot create the disk cache directory '%s': %s\n", this->dir.c_str(), ec.message().c_str());
     }
     scan();
     expire(server_kv_now_ms());
     SRV_INF("disk cache '%s': %zu entries, %.1f MiB (limit %.1f MiB)\n",
-            dir.c_str(), entries.size(), total / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            this->dir.c_str(), entries.size(), total / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
 }
 
 void server_kv_disk::scan() {
     std::error_code ec;
     std::vector<entry> found;
-    for (const auto & it : fs::directory_iterator(dir, ec)) {
-        const auto & p = it.path();
-        if (!it.is_regular_file() || p.extension() != KV_DISK_EXT) {
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path p = it->path();
+        std::error_code ec_f;
+        if (!fs::is_regular_file(p, ec_f)) {
+            continue;
+        }
+        if (is_stale_tmp(p)) {
+            // a write cut off by a crash or kill: never renamed, never counted, so it would stay forever
+            fs::remove(p, ec_f);
+            continue;
+        }
+        if (p.extension() != KV_DISK_EXT) {
             continue;
         }
         std::ifstream ifs(p, std::ios::binary | std::ios::ate);
@@ -130,7 +214,7 @@ void server_kv_disk::scan() {
         if (!ifs || !read_header(r, fingerprint, e)) {
             // another model or KV layout, or a partial write
             ifs.close();
-            fs::remove(p, ec);
+            fs::remove(p, ec_f);
             continue;
         }
         e.path = p.string();
@@ -150,11 +234,11 @@ bool server_kv_disk::save(const server_prompt_cache_state & state, int64_t t_las
     if (tokens.empty() || std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
         return false; // media chunks are not stored on disk
     }
-    if (limit_size > 0 && state.size() > limit_size) {
-        return false;
+    if ((limit_size > 0 && state.size() > limit_size) || (limit_ns > 0 && state.size() > limit_ns)) {
+        return false; // would be deleted again right after the write
     }
 
-    const std::string name = string_format("%013" PRId64 "-%06" PRIu64 "%s", t_last, n_files++, KV_DISK_EXT);
+    const std::string name = string_format("%013" PRId64 "-%06x-%06" PRIu64 "%s", t_last, instance, n_files++, KV_DISK_EXT);
     const fs::path path = fs::path(dir) / name;
     const fs::path tmp  = fs::path(dir) / (name + ".tmp");
 
@@ -270,6 +354,22 @@ std::list<server_kv_disk::entry>::iterator server_kv_disk::find(const std::strin
 }
 
 bool server_kv_disk::read(const entry & e, server_prompt_cache_state & out) const {
+    // a large entry is read whole into RAM: when RAM is short the allocation fails, and that must be a cache miss
+    // (the prompt is recomputed), not an uncaught exception that ends the server
+    try {
+        return read_impl(e, out);
+    } catch (const std::bad_alloc &) {
+        SRV_WRN("not enough RAM to read '%s' (%.1f MiB), recomputing instead\n", e.path.c_str(), e.size / (1024.0 * 1024.0));
+    } catch (const std::length_error &) {
+        SRV_WRN("'%s' has an invalid length, recomputing instead\n", e.path.c_str());
+    }
+    out.data.main.clear();
+    out.data.drft.clear();
+    out.prompt.checkpoints.clear();
+    return false;
+}
+
+bool server_kv_disk::read_impl(const entry & e, server_prompt_cache_state & out) const {
     std::ifstream ifs(e.path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return false;

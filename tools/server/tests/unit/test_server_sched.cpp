@@ -18,6 +18,7 @@ int main() {
     expect(prompt_token_limit(2048, 3, 256), 259, "3 decode tokens + 256 prompt tokens");
     expect(prompt_token_limit(200, 3, 256), 200, "never above n_batch");
     expect(prompt_token_limit(2048, 4, -1), 2048, "negative budget treated as disabled");
+    expect(prompt_token_limit(2048, 4, 2147483647), 2048, "huge budget does not overflow");
     using V = std::vector<int32_t>;
     auto skip = [](std::vector<V> ls) {
         std::vector<const V *> ptrs;

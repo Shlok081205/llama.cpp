@@ -96,16 +96,6 @@ void server_queue::pop_deferred_task(int id_slot) {
     if (!queue_tasks_deferred.empty()) {
         auto pick = queue_tasks_deferred.end();
 
-        // a task that uses the specified slot
-        if (id_slot >= 0) {
-            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                if (it->id_slot == id_slot) {
-                    pick = it;
-                    break;
-                }
-            }
-        }
-
         // the oldest task, the oldest quick resume
         auto oldest = queue_tasks_deferred.end();
         auto quick  = queue_tasks_deferred.end();
@@ -117,9 +107,19 @@ void server_queue::pop_deferred_task(int id_slot) {
                 quick = it;
             }
         }
+        const bool starving = ggml_time_ms() - oldest->t_queued >= defer_max_wait_ms;
+
+        // a task that uses the specified slot, unless another task waited too long
+        if (id_slot >= 0 && !starving) {
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->id_slot == id_slot) {
+                    pick = it;
+                    break;
+                }
+            }
+        }
 
         if (pick == queue_tasks_deferred.end()) {
-            const bool starving = ggml_time_ms() - oldest->t_queued >= defer_max_wait_ms;
             if (starving || quick == queue_tasks_deferred.end()) {
                 if (starving && quick != queue_tasks_deferred.end() && quick != oldest) {
                     n_starved++;
@@ -388,6 +388,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 });
                 if (res) {
                     break; // new task arrived or terminate
+                }
+                if (callback_idle) {
+                    lock.unlock();
+                    callback_idle();
                 }
                 // otherwise, loop again to check sleeping condition
             }

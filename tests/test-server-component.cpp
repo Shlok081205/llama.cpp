@@ -4,11 +4,17 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
+#include "../tools/server/server-kv-disk.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <regex>
 #include <string>
 #include <thread>
@@ -359,7 +365,8 @@ static void test_server_pipe(testing & t) {
         server_pipe<int> p;
         std::thread producer([&]() {
             for (int i = 0; i < n; i++) {
-                p.write(int(i));
+                int v = i; // MSVC does not bind int(i) to T && here
+                p.write(std::move(v));
             }
             p.close_write();
         });
@@ -740,6 +747,93 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// prompt cache tiers (RAM -> disk), no model required
+//
+
+namespace fs = std::filesystem;
+
+static fs::path kv_test_dir() {
+    const fs::path dir = fs::temp_directory_path() / ("llama-kv-tier-test-" + std::to_string(std::random_device{}()));
+    fs::remove_all(dir);
+    return dir;
+}
+
+static server_prompt kv_test_prompt(llama_tokens tokens, const std::string & ns) {
+    server_prompt p;
+    p.tokens = server_tokens(tokens, false);
+    p.ns     = ns;
+    return p;
+}
+
+static void test_prompt_cache_ns_limit(testing & t) {
+    const fs::path dir = kv_test_dir();
+    server_prompt_cache pc(1, 0); // 1 MiB RAM
+    pc.limit_ns = 1000;
+    pc.disk = std::make_shared<server_kv_disk>(dir.string(), 1 << 20, 1000, 0, 42);
+
+    auto * a = pc.alloc(kv_test_prompt({1, 2, 3}, "u1"), 600, 0);
+    t.assert_true("first entry fits", a != nullptr);
+    std::fill(a->data.main.begin(), a->data.main.end(), (uint8_t) 0xAB);
+
+    // larger than the user's share: dropped before it is filled, never written to disk as an empty state
+    auto * b = pc.alloc(kv_test_prompt({9, 8, 7}, "u1"), 1500, 0);
+    t.assert_true("oversize entry refused", b == nullptr);
+    t.assert_equal("no empty state on disk", (size_t) 0, pc.disk->entries.size());
+    t.assert_equal("older entry kept in RAM", (size_t) 1, pc.states.size());
+
+    // a normal entry over the share moves the older one to disk, and the new one is returned for filling
+    auto * c = pc.alloc(kv_test_prompt({5, 6, 7}, "u1"), 600, 0);
+    t.assert_true("new entry returned", c != nullptr && &pc.states.back() == c);
+    t.assert_equal("older entry on disk", (size_t) 1, pc.disk->entries.size());
+    if (!pc.disk->entries.empty()) {
+        server_prompt_cache_state st;
+        t.assert_true("disk entry reads", pc.disk->read(pc.disk->entries.front(), st));
+        t.assert_true("disk entry holds the filled data", st.data.main.size() == 600 && st.data.main[0] == 0xAB && st.data.main[599] == 0xAB);
+    }
+
+    pc.disk.reset();
+    fs::remove_all(dir);
+}
+
+static void test_kv_disk_files(testing & t) {
+    const fs::path dir = kv_test_dir();
+    fs::create_directories(dir);
+    {
+        std::ofstream f(dir / "old.mkv", std::ios::binary);
+        const uint32_t magic = 0x31564b4d; // "MKV1"
+        f.write((const char *) &magic, sizeof(magic));
+    }
+    { std::ofstream(dir / "video.mkv") << "not ours"; }
+    { std::ofstream(dir / "keep.txt") << "x"; }
+
+    const uint64_t fp = 0x2a;
+    const fs::path sub = dir / "000000000000002a";
+    fs::create_directories(sub);
+    { std::ofstream(sub / "cut.mkv.tmp") << "x"; }
+    { std::ofstream(sub / "live.mkv.tmp") << "x"; }
+    fs::last_write_time(sub / "cut.mkv.tmp", fs::file_time_type::clock::now() - std::chrono::hours(1));
+
+    {
+        server_kv_disk disk(dir.string(), 1 << 20, 1000, 0, fp);
+        t.assert_true("flat-layout cache file deleted", !fs::exists(dir / "old.mkv"));
+        t.assert_true("other files kept", fs::exists(dir / "keep.txt"));
+        t.assert_true("a .mkv that is not a cache file is kept", fs::exists(dir / "video.mkv"));
+        t.assert_true("old leftover temp file deleted", !fs::exists(sub / "cut.mkv.tmp"));
+        t.assert_true("fresh temp file (a write in progress) kept", fs::exists(sub / "live.mkv.tmp"));
+
+        server_prompt_cache_state st;
+        st.prompt = kv_test_prompt({1, 2, 3}, "u1");
+        st.data.main.assign(1500, 1);
+        t.assert_true("state over the namespace limit not written", !disk.save(st, 1));
+        st.data.main.assign(500, 1);
+        t.assert_true("state under the limit written", disk.save(st, 1));
+        t.assert_true("written to the fingerprint subdirectory", !disk.entries.empty() && fs::path(disk.entries.front().path).parent_path() == sub);
+    }
+
+    fs::remove_all(dir);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -767,6 +861,8 @@ int main(int argc, char ** argv) {
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("prompt_cache_ns_limit", test_prompt_cache_ns_limit);
+    t.test("kv_disk_files",   test_kv_disk_files);
 
     return t.summary();
 }

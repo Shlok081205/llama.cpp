@@ -1860,7 +1860,7 @@ void server_prompt_cache::evict_front() {
     states.pop_front();
 }
 
-void server_prompt_cache::enforce_ns_limit(const std::string & ns) {
+void server_prompt_cache::enforce_ns_limit(const std::string & ns, const server_prompt_cache_state * keep) {
     if (limit_ns == 0) {
         return;
     }
@@ -1872,7 +1872,7 @@ void server_prompt_cache::enforce_ns_limit(const std::string & ns) {
     }
     // over the user's share of RAM: the oldest entries of that user move to the disk tier (which has its own limit)
     for (auto it = states.begin(); it != states.end() && ns_size > limit_ns;) {
-        if (it->prompt.ns == ns) {
+        if (it->prompt.ns == ns && &*it != keep) {
             ns_size -= it->size();
             if (disk) {
                 disk->save(*it, it->t_last);
@@ -1969,6 +1969,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    // over one user's share: prompt_save() sends these to the disk tier before alloc(), so here it is only skipped
+    if (limit_ns > 0 && state_size_new > limit_ns) {
+        return nullptr;
+    }
+
     // remove any cached prompts of the same namespace that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
         if (it->prompt.ns != prompt.ns) {
@@ -2030,10 +2035,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     auto * res = &states.back();
 
-    enforce_ns_limit(prompt.ns);
+    // older entries of this user make room; the new entry is never the one evicted (it is not filled yet)
+    enforce_ns_limit(prompt.ns, res);
 
-    // the new entry itself may have been dropped by the namespace limit
-    return (!states.empty() && &states.back() == res) ? res : nullptr;
+    return res;
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::string & ns, int32_t n_public,

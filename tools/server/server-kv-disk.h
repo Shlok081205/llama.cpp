@@ -57,6 +57,10 @@ private:
     uint64_t n_files     = 0;
     size_t   total       = 0;
 
+    uint32_t instance    = 0; // random, part of every file name
+
     void scan();
+    void prune(const std::string & root);
     void enforce_limits(const std::string & ns);
+    bool read_impl(const entry & e, server_prompt_cache_state & out) const;
 };

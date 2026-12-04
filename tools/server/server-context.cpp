@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include <atomic>
 #include <thread>
+#include <chrono>
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
@@ -26,6 +27,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -371,12 +373,16 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        size_t ckpt_size = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            ckpt_size += ckpt->size();
+        }
+        // over one user's share: the disk tier has the same per-user limit, so no tier can keep it (skip the state copy)
+        if (prompt_cache.limit_ns > 0 && cur_size + ckpt_size > prompt_cache.limit_ns) {
+            return false;
+        }
         // too large for the RAM tier: straight to the disk tier instead of being dropped
         if (prompt_cache.disk && prompt_cache.limit_size > 0) {
-            size_t ckpt_size = 0;
-            for (const auto & ckpt : prompt.checkpoints) {
-                ckpt_size += ckpt->size();
-            }
             if (cur_size + ckpt_size > prompt_cache.limit_size) {
                 server_prompt_cache_state st;
                 st.prompt = prompt.clone();
@@ -1280,7 +1286,14 @@ private:
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             const int64_t t_start = ggml_time_us();
-            if (!load_model(params_base)) {
+            // the memory may be taken by another process while asleep: retry for about 30 s before giving up
+            bool loaded = load_model(params_base);
+            for (int i = 0; !loaded && i < 6; i++) {
+                SRV_WRN("failed to reload model after sleeping, retry %d of 6 in 5 s\n", i + 1);
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                loaded = load_model(params_base);
+            }
+            if (!loaded) {
                 GGML_ABORT("failed to reload model after sleeping");
             }
             metrics.n_wake++;
@@ -1783,10 +1796,29 @@ private:
     uint64_t kv_fingerprint() const {
         char desc[256] = {0};
         llama_model_desc(model_tgt, desc, sizeof(desc));
-        const std::string s = string_format("%s|%" PRIu64 "|%" PRIu64 "|%d|%d|%d|%d|%d",
+        std::string s = string_format("%s|%" PRIu64 "|%" PRIu64 "|%d|%d|%d|%d|%d",
             desc, llama_model_size(model_tgt), llama_model_n_params(model_tgt),
             llama_model_n_embd(model_tgt), llama_model_n_layer(model_tgt),
             (int) params_base.cache_type_k, (int) params_base.cache_type_v, ctx_dft ? 1 : 0);
+        // two fine-tunes of one architecture at one quant have the same numbers above: the model file itself
+        // (path, size, modification time) tells them apart, so a swapped model never restores the old model's KV
+        {
+            std::error_code ec;
+            const std::filesystem::path mp(params_base.model.path);
+            const auto fsize = std::filesystem::file_size(mp, ec);
+            const auto mtime = ec ? 0 : (long long) std::filesystem::last_write_time(mp, ec).time_since_epoch().count();
+            s += string_format("|%s|%llu|%lld", params_base.model.path.c_str(), ec ? 0ull : (unsigned long long) fsize, mtime);
+        }
+        // settings that change the KV values for the same tokens
+        s += string_format("|rope %g %g %g", params_base.rope_freq_base, params_base.rope_freq_scale, params_base.yarn_ext_factor);
+        for (const auto & la : params_base.lora_adapters) {
+            s += string_format("|lora %s %g", la.path.c_str(), la.scale);
+        }
+        if (model_dft) {
+            char desc_dft[256] = {0};
+            llama_model_desc(model_dft, desc_dft, sizeof(desc_dft));
+            s += string_format("|draft %s %" PRIu64, desc_dft, llama_model_size(model_dft));
+        }
         uint64_t h = 1469598103934665603ull; // FNV-1a
         for (const unsigned char c : s) {
             h ^= c;
@@ -1799,6 +1831,11 @@ private:
         return params_base.kv_admit && params_base.kv_unified && llama_get_memory(ctx_tgt) != nullptr;
     }
 
+    // free cells a paused reply needs beyond its prompt to resume while others run (see kv_manage_pressure)
+    int64_t kv_resume_headroom() const {
+        return std::max<int64_t>(params_base.kv_admit_reserve, std::min<int64_t>(512, (int64_t) llama_n_ctx(ctx_tgt) / 20));
+    }
+
     // free cells of the KV pool after setting aside the room paused replies need to resume, -1 if unknown
     int64_t kv_free() const {
         const int64_t used = llama_memory_n_used(llama_get_memory(ctx_tgt));
@@ -1808,7 +1845,12 @@ private:
         int64_t res = (int64_t) llama_n_ctx(ctx_tgt) - used;
         for (const auto & slot : slots) {
             if (slot.paused) {
-                res -= slot.prompt.n_tokens() + params_base.kv_admit_reserve;
+                res -= slot.prompt.n_tokens() + kv_resume_headroom();
+            } else if (slot.is_processing() && slot.task &&
+                       (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                // admitted but not prefilled yet: its prompt is not in the pool, so llama_memory_n_used() does not
+                // count it; without this, a burst of large prompts is admitted against the same free cells
+                res -= std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - slot.prompt.n_tokens()) + params_base.kv_admit_reserve;
             }
         }
         return res;
@@ -1959,7 +2001,11 @@ private:
             const int64_t used = llama_memory_n_used(llama_get_memory(ctx_tgt));
             const int64_t free = (int64_t) llama_n_ctx(ctx_tgt) - used - need;
             const int64_t step = 1 + next->get_n_draft_max();
-            if (used < 0 || free < next->prompt.n_tokens() + step + params_base.kv_admit_reserve) {
+            // with other replies running, resume only with real headroom (512 tokens or 5% of the pool, whichever is
+            // smaller): resuming with just the reserve free gets the reply paused again a few tokens later, and every
+            // pause and resume copies its whole state. With nothing else running, any fit is enough (else it never resumes).
+            const int64_t headroom = n_active > 0 ? kv_resume_headroom() : params_base.kv_admit_reserve;
+            if (used < 0 || free < next->prompt.n_tokens() + step + headroom) {
                 if (!evict_idle_slot(nullptr)) {
                     break;
                 }
@@ -2045,6 +2091,10 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        // --cache-ttl also applies while no request arrives
+        queue_tasks.on_idle([this]() {
+            cache_expire();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -5996,6 +6046,30 @@ static json chat_public_prefix_tokens(const llama_vocab * vocab, const json & bo
     }
 }
 
+// true if the request may choose its cache namespace and slot: no --cache-ns-token, or the right X-Cache-Ns-Token header
+static bool cache_ns_allowed(const common_params & params, const server_http_req & req) {
+    const std::string & want = params.cache_ns_token;
+    if (want.empty()) {
+        return true;
+    }
+    static const std::string name = "x-cache-ns-token";
+    for (const auto & [key, value] : req.headers) {
+        if (key.size() != name.size() ||
+            !std::equal(key.begin(), key.end(), name.begin(), [](char a, char b) { return std::tolower((unsigned char) a) == b; })) {
+            continue;
+        }
+        if (value.size() != want.size()) {
+            return false;
+        }
+        unsigned char diff = 0;
+        for (size_t i = 0; i < want.size(); i++) {
+            diff |= (unsigned char) (value[i] ^ want[i]);
+        }
+        return diff == 0;
+    }
+    return false;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -6049,6 +6123,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
+        const bool ns_allowed = cache_ns_allowed(params, req);
+
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
 
@@ -6063,11 +6139,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.apply_chat_session(chat_session);
 
-            task.id_slot = json_value(data, "id_slot", -1);
+            task.id_slot = ns_allowed ? json_value(data, "id_slot", -1) : -1;
 
             // cache namespace (one per user) and the length of the shared system prompt, see oaicompat chat
-            task.cache_ns = json_value(data, "cache_ns", std::string());
-            if (data.contains("cache_public_tokens") && data.at("cache_public_tokens").is_array()) {
+            task.cache_ns = ns_allowed ? json_value(data, "cache_ns", std::string()) : std::string();
+            if (ns_allowed && data.contains("cache_public_tokens") && data.at("cache_public_tokens").is_array()) {
                 const auto & pub = data.at("cache_public_tokens");
                 const auto & tok = task.tokens;
                 int32_t n = 0;
@@ -6525,6 +6601,10 @@ void server_routes::init_routes() {
 
     this->get_slots = [this](const server_http_req & req) {
         auto res = create_response();
+        if (!cache_ns_allowed(params, req)) {
+            res->error(format_error_response("the slots list needs the X-Cache-Ns-Token header", ERROR_TYPE_PERMISSION));
+            return res;
+        }
         if (!params.endpoint_slots) {
             res->error(format_error_response("This server does not support slots endpoint. Start it with `--slots`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -6567,6 +6647,10 @@ void server_routes::init_routes() {
 
     this->post_slots = [this](const server_http_req & req) {
         auto res = create_response();
+        if (!cache_ns_allowed(params, req)) {
+            res->error(format_error_response("slot actions need the X-Cache-Ns-Token header", ERROR_TYPE_PERMISSION));
+            return res;
+        }
         if (params.slot_save_path.empty()) {
             res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -6735,6 +6819,8 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // computed here from the messages, never taken from the client
+        body_parsed.erase("cache_public_tokens");
         if (body.contains("cache_ns") && body.at("cache_ns").is_string()) {
             body_parsed["cache_ns"] = body.at("cache_ns");
             body_parsed["cache_public_tokens"] = chat_public_prefix_tokens(ctx_server.vocab, body, meta->chat_params);

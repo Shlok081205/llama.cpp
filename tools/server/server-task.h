@@ -831,7 +831,8 @@ private:
     // drops the oldest RAM entry, writing it to the disk tier first
     void evict_front();
 
-    void enforce_ns_limit(const std::string & ns);
+    // `keep` (the entry alloc() just inserted, not filled yet) is never evicted: saving it would write an empty state
+    void enforce_ns_limit(const std::string & ns, const server_prompt_cache_state * keep);
 };
 
 // used exclusively by router mode

@@ -665,6 +665,7 @@ struct common_params {
     int32_t cache_disk_mib      = 20480; // total size limit of the disk tier
     int32_t cache_ttl           = 0;     // seconds without use after which a cached prompt is deleted (0 = never)
     int32_t cache_ns_mib        = 0;     // per-namespace (user) limit of the RAM and of the disk tier (0 = none)
+    std::string cache_ns_token  = "";    // if set, cache_ns, cache_public_tokens and id_slot are used only from requests with this X-Cache-Ns-Token header
     int32_t cache_public_mib    = 256;   // RAM for the shared system prompts of all namespaces (0 = off)
     bool    kv_admit            = true;  // unified KV: start a task only when the pool has room, pause replies under pressure
     int32_t kv_admit_reserve    = 64;    // tokens kept free per admitted task
