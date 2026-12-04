@@ -6544,6 +6544,10 @@ void server_routes::init_routes() {
             return res;
         }
 
+        // the gauges are averaged over the window between two scrapes; `?reset=0` reads them without starting a new
+        // window, so a liveness probe (the launchers check the task loop with it) does not disturb a dashboard
+        const bool reset_bucket = req.get_param("reset") != "0";
+
         // render response using cached_metrics
         auto use_cached_metrics = [&]() {
             std::unique_lock<std::mutex> lock(mutex_cache);
@@ -6553,9 +6557,10 @@ void server_routes::init_routes() {
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
             res->data = tmp.to_metrics();
-            // the gauges are averaged over the window between two scrapes
-            cached_metrics.reset_bucket();
-            should_reset_buckets = true;
+            if (reset_bucket) {
+                cached_metrics.reset_bucket();
+                should_reset_buckets = true;
+            }
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -6566,8 +6571,7 @@ void server_routes::init_routes() {
             {
                 server_task task(SERVER_TASK_TYPE_METRICS);
                 task.id = res->rd.get_new_id();
-                // the gauges are averaged over the window between two scrapes
-                task.metrics_reset_bucket = true;
+                task.metrics_reset_bucket = reset_bucket;
                 res->rd.post_task(std::move(task), true); // high-priority task
             }
 
