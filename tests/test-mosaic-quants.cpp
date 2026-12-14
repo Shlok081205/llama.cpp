@@ -112,7 +112,7 @@ static int test_mul_mat(ggml_type type, int n, int rows, int batch, int threads,
     std::uniform_int_distribution<int> byte(0, 255);
     std::uniform_real_distribution<float> scale(0.002f, 0.05f), offs(-0.02f, 0.02f), act(-3.0f, 3.0f);
 
-    ggml_init_params ip = { (size_t) 64 * 1024 * 1024, nullptr, false };
+    ggml_init_params ip = { (size_t) 64 * 1024 * 1024 + (size_t) n * batch * 12 + row_bytes * rows, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * W = ggml_new_tensor_2d(ctx, type, n, rows);
     ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, batch);
@@ -170,6 +170,11 @@ int main() {
                 fails += test_mul_mat(t, 4096, 48, batch, threads, rng);
             }
         }
+        // prompt-sized batches: many weight rows and src1 rows, wide rows (ffn_down), odd tails
+        fails += test_mul_mat(t, 4096, 256, 512, 6, rng);
+        fails += test_mul_mat(t, 12288, 128, 512, 6, rng);
+        fails += test_mul_mat(t, 4096, 200, 37, 6, rng);
+        fails += test_mul_mat(t, 18944, 64, 33, 6, rng);
     }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;

@@ -117,6 +117,13 @@ float  ggml_mosaic_dot_decoded (enum ggml_type type, int64_t n, const void * GGM
                                 const float * GGML_RESTRICT ydy, const float * GGML_RESTRICT ysum);
 void   ggml_mosaic_dot_decoded_x4(enum ggml_type type, int64_t n, const void * GGML_RESTRICT dec,
                                   const void * const * vys, const float * const * ydy, const float * const * ysum, float * out);
+// interleaved layout for prompt-sized batches; ggml_mosaic_il_size returns 0 when not available
+size_t ggml_mosaic_il_size      (enum ggml_type type, int64_t n);
+size_t ggml_mosaic_il_col_bytes (enum ggml_type type, int64_t n);
+void   ggml_mosaic_il_decode_row(enum ggml_type type, int64_t n, const void * GGML_RESTRICT vx, void * GGML_RESTRICT dec);
+void   ggml_mosaic_il_prep_col  (enum ggml_type type, int64_t n, const void * GGML_RESTRICT vy, void * GGML_RESTRICT out);
+void   ggml_mosaic_il_dot_2x4   (enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
+                                 const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out);
 
 #ifdef __cplusplus
 }
