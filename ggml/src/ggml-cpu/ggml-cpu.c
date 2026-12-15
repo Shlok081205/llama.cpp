@@ -1189,7 +1189,7 @@ void ggml_set_f32_nd(const struct ggml_tensor * tensor, int i0, int i1, int i2, 
 
 // ggml_compute_forward_mul_mat
 
-// Mosaic AVX-512 batched path: src1 converted to Q8_K in wdata, then each row prepared once (permuted + block sums).
+// Mosaic AVX-512 / AVX2 batched path: src1 converted to Q8_K in wdata, then each row prepared once (permuted + block sums).
 // Below 16 src1 rows the interleaved decode does not pay off (speculative verification keeps the plain decode path).
 static bool ggml_mosaic_use_il(const struct ggml_tensor * src0, const struct ggml_tensor * src1, enum ggml_type vec_dot_type) {
     return ggml_mosaic_il_col_bytes(src0->type, src0->ne[0]) > 0 && vec_dot_type == GGML_TYPE_Q8_K && src1->type != vec_dot_type &&
@@ -1201,10 +1201,16 @@ static char * ggml_mosaic_il_pre(void * wdata, size_t row_size, int64_t nrows) {
     return (char *) (((uintptr_t) wdata + row_size * (size_t) nrows + 63) & ~(uintptr_t) 63);
 }
 
-// Mosaic interleaved weight rows decoded per chunk: as many as fit in ~768 KB (L2), 16..128
+// Mosaic interleaved weight rows decoded per chunk: as many as fit in the L2 budget, 16..128.
+// AVX-512 CPUs (Zen 4/5, recent Intel) have 1-2 MB of L2; AVX2-only ones have 256-512 KB.
+#if defined(__AVX512F__)
+#define GGML_MOSAIC_IL_L2 (768u * 1024u)
+#else
+#define GGML_MOSAIC_IL_L2 (384u * 1024u)
+#endif
 static int64_t ggml_mosaic_chunk_rows(enum ggml_type type, int64_t n) {
     const size_t  stride = (ggml_mosaic_il_size(type, n) + 63) & ~(size_t) 63;
-    const int64_t r      = (int64_t) ((768u * 1024u) / stride);
+    const int64_t r      = (int64_t) (GGML_MOSAIC_IL_L2 / stride);
     return MAX(16, MIN(r, 128)) & ~(int64_t) 15;
 }
 
@@ -1254,7 +1260,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 2/3-bit codes again for each (row, column) pair. Exact same integer sums as vec_dot.
     const size_t mosaic_dec = ggml_mosaic_decoded_size(type, ne00);
     if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
-        // AVX-512: interleaved rows x src1 rows prepared once per matmul (see ggml_compute_forward_mul_mat)
+        // AVX-512 / AVX2: interleaved rows x src1 rows prepared once per matmul (see ggml_compute_forward_mul_mat)
         const size_t  stride = (ggml_mosaic_il_size(type, ne00) + 63) & ~(size_t) 63;
         const size_t  cb     = ggml_mosaic_il_col_bytes(type, ne00);
         const char  * pre    = ggml_mosaic_il_pre(params->wdata, row_size, ne11 * ne12);
