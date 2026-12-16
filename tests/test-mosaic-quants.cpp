@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <random>
@@ -225,6 +226,51 @@ static void bench_vec_dot(ggml_type type, std::mt19937 & rng) {
     printf("%-15s speed  n=%d  %7.1f ns/row  %6.2f GB/s weights  (%g)\n", tt->type_name, n, ns, row_bytes / ns, (double) (sink != 0.0f));
 }
 
+// 5) speed: batched mul_mat (prompt processing), rows x n weights times n x batch F32 activations (src1 -> Q8_K
+// conversion included); best of a few runs. Mosaic weights are random codes, Q4_K is quantized from random floats.
+// Informational, never fails. MOSAIC_BENCH_THREADS overrides the thread count (default 6).
+static void bench_mul_mat(ggml_type type, int n, int rows, int batch, int threads, std::mt19937 & rng) {
+    const auto * tt = ggml_get_type_traits(type);
+    const size_t row_bytes = ggml_row_size(type, n);
+    ggml_init_params ip = { (size_t) 64 * 1024 * 1024 + (size_t) n * batch * 4 + (size_t) rows * batch * 4 + row_bytes * rows, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * W = ggml_new_tensor_2d(ctx, type, n, rows);
+    ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, batch);
+    std::uniform_real_distribution<float> act(-3.0f, 3.0f);
+    uint8_t * wd = (uint8_t *) W->data;
+    if (tt->from_float_ref == nullptr) {
+        std::uniform_int_distribution<int> byte(0, 255);
+        std::uniform_real_distribution<float> scale(0.002f, 0.05f), offs(-0.02f, 0.02f);
+        for (size_t i = 0; i < row_bytes * rows; ++i) wd[i] = (uint8_t) byte(rng);
+        for (size_t i = 0; i < row_bytes * rows / tt->type_size; ++i) {
+            uint8_t * blk = wd + i * tt->type_size;
+            const uint16_t d = f32_to_f16(scale(rng));
+            memcpy(blk, &d, 2);
+            if (type == GGML_TYPE_MOSAIC_Q3_A128) { const uint16_t m = f32_to_f16(offs(rng)); memcpy(blk + 2, &m, 2); }
+        }
+    } else {
+        std::vector<float> wf((size_t) n * rows);
+        for (auto & v : wf) v = act(rng) * 0.02f;
+        ggml_quantize_chunk(type, wf.data(), wd, 0, rows, n, nullptr);
+    }
+    float * xd = (float *) X->data;
+    for (size_t i = 0; i < (size_t) n * batch; ++i) xd[i] = act(rng);
+
+    ggml_tensor * Y = ggml_mul_mat(ctx, W, X);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, Y);
+    ggml_graph_compute_with_ctx(ctx, gf, threads);   // warm-up
+    double best = 1e30;
+    for (int rep = 0; rep < 5; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_graph_compute_with_ctx(ctx, gf, threads);
+        best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    ggml_free(ctx);
+    printf("%-15s mul_mat speed  %d x %d x batch %d, %d threads  %8.2f ms  %7.1f GFLOP/s\n",
+           tt->type_name, rows, n, batch, threads, best, 2.0 * n * rows * batch / (best * 1e6));
+}
+
 int main() {
     ggml_cpu_init();
     std::mt19937 rng(1234);
@@ -248,6 +294,11 @@ int main() {
     }
     for (ggml_type t : {GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128, GGML_TYPE_MOSAIC_Q1_V128, GGML_TYPE_MOSAIC_Q2_V128, GGML_TYPE_MOSAIC_Q3_V128, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}) {
         bench_vec_dot(t, rng);
+    }
+    const char * bt = std::getenv("MOSAIC_BENCH_THREADS");
+    const int bench_threads = bt != nullptr && std::atoi(bt) > 0 ? std::atoi(bt) : 6;
+    for (ggml_type t : {GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128, GGML_TYPE_MOSAIC_Q1_V128, GGML_TYPE_MOSAIC_Q2_V128, GGML_TYPE_MOSAIC_Q3_V128, GGML_TYPE_Q4_K}) {
+        bench_mul_mat(t, 4096, 4096, 512, bench_threads, rng);
     }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
