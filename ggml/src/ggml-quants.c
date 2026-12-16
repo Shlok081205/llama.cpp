@@ -2530,6 +2530,40 @@ void dequantize_row_mosaic_q1_v128(const block_mosaic_q1_v128 * GGML_RESTRICT x,
     }
 }
 
+void dequantize_row_mosaic_q2_v128(const block_mosaic_q2_v128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_Q2_V128 == 0);
+    const int64_t nb = k / QK_MOSAIC_Q2_V128;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d) * (1.0f / MOSAIC_Q2_V128_GRID_SCALE);
+        for (int v = 0; v < 32; ++v) {
+            const int8_t * g = mosaic_q2_v128_grid + 4 * x[i].qs[v];
+            y[4 * v + 0] = d * g[0];
+            y[4 * v + 1] = d * g[1];
+            y[4 * v + 2] = d * g[2];
+            y[4 * v + 3] = d * g[3];
+        }
+        y += QK_MOSAIC_Q2_V128;
+    }
+}
+
+void dequantize_row_mosaic_q3_v128(const block_mosaic_q3_v128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_Q3_V128 == 0);
+    const int64_t nb = k / QK_MOSAIC_Q3_V128;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d) * (1.0f / MOSAIC_Q3_V128_GRID_SCALE);
+        for (int t = 0; t < 16; ++t) {
+            const uint8_t * p = x[i].qs + 3 * t;
+            const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            for (int j = 0; j < 4; ++j) {
+                const int8_t * g = mosaic_q3_v128_grid + 2 * ((w >> (6 * j)) & 0x3F);
+                y[8 * t + 2 * j + 0] = d * g[0];
+                y[8 * t + 2 * j + 1] = d * g[1];
+            }
+        }
+        y += QK_MOSAIC_Q3_V128;
+    }
+}
+
 void dequantize_row_mosaic_q2_g64(const block_mosaic_q2_g64 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_MOSAIC_Q2_G64 == 0);
     const int64_t nb = k / QK_MOSAIC_Q2_G64;
@@ -5748,6 +5782,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MOSAIC_Q1_V128:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_q1_v128, data, nb);
+            } break;
+        case GGML_TYPE_MOSAIC_Q2_V128:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_q2_v128, data, nb);
+            } break;
+        case GGML_TYPE_MOSAIC_Q3_V128:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_q3_v128, data, nb);
             } break;
         default:
             {

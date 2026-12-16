@@ -6901,6 +6901,8 @@ class GGMLQuantizationType(IntEnum):
     MOSAIC_Q2_G128 = 45
     MOSAIC_Q3_A128 = 46
     MOSAIC_Q1_V128 = 47
+    MOSAIC_Q2_V128 = 48
+    MOSAIC_Q3_V128 = 49
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7140,6 +7142,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.MOSAIC_Q2_G128: (128, 2 + 32),
     GGMLQuantizationType.MOSAIC_Q3_A128: (128, 4 + 48),
     GGMLQuantizationType.MOSAIC_Q1_V128: (128, 2 + 24),
+    GGMLQuantizationType.MOSAIC_Q2_V128: (128, 2 + 32),
+    GGMLQuantizationType.MOSAIC_Q3_V128: (128, 2 + 48),
 }
 
 

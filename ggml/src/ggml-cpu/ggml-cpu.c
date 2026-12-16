@@ -437,6 +437,18 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_MOSAIC_Q2_V128] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_mosaic_q2_v128_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_MOSAIC_Q3_V128] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_mosaic_q3_v128_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_MOSAIC_Q3_A128] = {
         .from_float               = NULL,
         .vec_dot                  = ggml_vec_dot_mosaic_q3_a128_q8_K,
