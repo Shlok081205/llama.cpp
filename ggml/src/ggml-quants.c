@@ -2510,6 +2510,26 @@ static inline void dequantize_mosaic_q2_block(float d, const uint8_t * GGML_REST
     }
 }
 
+void dequantize_row_mosaic_v1(const block_mosaic_v1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MOSAIC_V1 == 0);
+    const int64_t nb = k / QK_MOSAIC_V1;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d) * (1.0f / 32.0f);
+        for (int t = 0; t < 8; ++t) {
+            const uint8_t * p = x[i].qs + 3 * t;
+            const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            for (int j = 0; j < 4; ++j) {
+                const int8_t * g = mosaic_v1_grid + 4 * ((w >> (6 * j)) & 0x3F);
+                y[16 * t + 4 * j + 0] = d * g[0];
+                y[16 * t + 4 * j + 1] = d * g[1];
+                y[16 * t + 4 * j + 2] = d * g[2];
+                y[16 * t + 4 * j + 3] = d * g[3];
+            }
+        }
+        y += QK_MOSAIC_V1;
+    }
+}
+
 void dequantize_row_mosaic_q2_g64(const block_mosaic_q2_g64 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_MOSAIC_Q2_G64 == 0);
     const int64_t nb = k / QK_MOSAIC_Q2_G64;
@@ -5724,6 +5744,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_MOSAIC_Q3_A128:
             {
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_mosaic_q3_a128, data, nb, d, m);
+            } break;
+        case GGML_TYPE_MOSAIC_V1:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_mosaic_v1, data, nb);
             } break;
         default:
             {

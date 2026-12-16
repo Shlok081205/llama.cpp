@@ -1491,3 +1491,19 @@ class MOSAIC_Q3_A128(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q3_A128):
             ((b2 >> 5) & 0x07),
         ], axis=-1).astype(np.int32) - 4
         return d * c.reshape((n_blocks, 128)).astype(np.float32) + m
+
+
+class MOSAIC_V1(__Quant, qtype=GGMLQuantizationType.MOSAIC_V1):
+    # 4-dim, 64-entry int8 codebook (scale 1/32); same table as ggml-common.h mosaic_v1_grid
+    grid = np.array([-62, 1, -24, 13, -61, -5, 7, -25, -55, -30, 22, 14, -53, 53, -3, 0, -46, 18, 17, 39, -45, 18, 46, -2, -44, 3, -38, -38, -39, -43, -28, 0, -39, -20, -17, 55, -35, 31, -48, 6, -32, -52, 7, -33, -31, 20, -2, -2, -31, 33, 13, -46, -27, -11, 42, -51, -23, 36, -24, 49, -21, -13, -1, 19, -20, -9, 18, -14, -19, -24, 63, -5, -19, -7, -42, 25, -18, -17, 41, 43, -18, -13, -3, -49, -16, -52, 25, 8, -13, -2, -25, -13, -13, 54, 31, -5, -11, 47, -34, -29, -7, -8, -70, -9, -7, 13, 24, 15, -6, -50, -3, 44, -5, -38, -41, -37, -3, 44, 27, 44, 0, 20, -12, 20, 2, -33, -7, -6, 2, 0, 8, 64, 2, 20, 47, -26, 2, 23, -1, -20, 2, 63, -10, 11, 5, 16, -21, -65, 7, 17, 66, 19, 8, -42, -45, 18, 11, -14, 31, 2, 11, 34, -53, 14, 13, -4, -38, 53, 14, -42, 38, -31, 15, -14, 2, 25, 18, -70, -6, -4, 18, -8, 2, -25, 21, 6, 28, -57, 22, -1, -23, 3, 22, 53, 11, -39, 24, 9, -45, -34, 26, -36, -5, -55, 26, 18, 14, 1, 27, -43, 41, 27, 35, 32, -11, 43, 37, 4, 33, 41, 41, 43, -24, -9, 41, 50, 32, 7, 44, -32, -34, -16, 45, -32, -12, 40, 47, 0, 49, -15, 48, 1, -52, 15, 50, -33, 13, -6, 56, 10, -4, -36, 65, 6, 0, 13], dtype=np.int8).reshape(64, 4)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        d, qs = np.hsplit(blocks, [2])
+        d = d.view(np.float16).astype(np.float32) / 32.0
+        q = qs.astype(np.uint32).reshape(n_blocks, 8, 3)
+        word = q[..., 0] | (q[..., 1] << 8) | (q[..., 2] << 16)
+        idx = np.stack([(word >> s) & 0x3F for s in (0, 6, 12, 18)], axis=-1).reshape(n_blocks, 32)
+        return (d * cls.grid[idx].reshape(n_blocks, 128).astype(np.float32)).reshape(n_blocks, 128)
+

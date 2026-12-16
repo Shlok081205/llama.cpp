@@ -956,6 +956,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mosaic_q2_g128,
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_MOSAIC_V1] = {
+        .type_name                = "mosaic_v1",
+        .blck_size                = QK_MOSAIC_V1,
+        .type_size                = sizeof(block_mosaic_v1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_mosaic_v1,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_MOSAIC_Q3_A128] = {
         .type_name                = "mosaic_q3_a128",
         .blck_size                = QK_MOSAIC_Q3_A128,

@@ -1602,6 +1602,34 @@ void ggml_vec_dot_mosaic_q3_a128_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
     mosaic_vec_dot(GGML_TYPE_MOSAIC_Q3_A128, n, s, vx, vy);
 }
 
+// Mosaic V1 (1.625 bpw vector codebook) against Q8_K: integer dot of the int8 grid with the int8 activations,
+// one weight block (128) = half a Q8_K block. Scalar reference; SIMD versions come later.
+void ggml_vec_dot_mosaic_v1_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_K == 0);
+    UNUSED(bs); UNUSED(bx); UNUSED(by); UNUSED(nrc);
+    const block_mosaic_v1 * GGML_RESTRICT x = (const block_mosaic_v1 *) vx;
+    const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy;
+    const int nb = n / QK_MOSAIC_V1;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const block_q8_K * yb = &y[(i * QK_MOSAIC_V1) / QK_K];
+        const int8_t * q = yb->qs + (i * QK_MOSAIC_V1) % QK_K;
+        int32_t isum = 0;
+        for (int t = 0; t < 8; ++t) {
+            const uint8_t * p = x[i].qs + 3 * t;
+            const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            for (int j = 0; j < 4; ++j) {
+                const int8_t * g = mosaic_v1_grid + 4 * ((w >> (6 * j)) & 0x3F);
+                const int8_t * qq = q + 16 * t + 4 * j;
+                isum += g[0] * qq[0] + g[1] * qq[1] + g[2] * qq[2] + g[3] * qq[3];
+            }
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * yb->d * (float) isum;
+    }
+    *s = sumf * (1.0f / 32.0f);
+}
+
 float ggml_mosaic_dot_scalar_ref(enum ggml_type type, int n, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
     return mosaic_dot_scalar(type, n, vx, (const block_q8_K *) vy);
 }

@@ -263,7 +263,8 @@ extern "C" {
         GGML_TYPE_MOSAIC_Q2_G64  = 44, // Mosaic 2-bit Gaussian levels, group 64
         GGML_TYPE_MOSAIC_Q2_G128 = 45, // Mosaic 2-bit Gaussian levels, group 128
         GGML_TYPE_MOSAIC_Q3_A128 = 46, // Mosaic 3-bit asymmetric, group 128
-        GGML_TYPE_COUNT   = 47,
+        GGML_TYPE_MOSAIC_V1 = 47,      // Mosaic 1.625-bit vector codebook (4-dim, 64 codes), group 128
+        GGML_TYPE_COUNT   = 48,
     };
 
     // [TAG_GGML_PREC]
