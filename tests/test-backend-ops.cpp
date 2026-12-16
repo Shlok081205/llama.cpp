@@ -160,6 +160,25 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
 
     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
+    } else if (tensor->type >= GGML_TYPE_MOSAIC_Q2_G64 && tensor->type <= GGML_TYPE_MOSAIC_Q3_V128) {
+        // Mosaic types have no quantizer: random codes, then a valid fp16 scale (and Q3_A128 offset) per block
+        const size_t bsz = ggml_type_size(tensor->type);
+        std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
+        std::default_random_engine gen(std::random_device{}());
+        std::uniform_int_distribution<int> byte(0, 255);
+        std::uniform_real_distribution<float> scale(0.002f, 0.05f), offs(-0.02f, 0.02f);
+        for (auto & v : dataq) {
+            v = (uint8_t) byte(gen);
+        }
+        for (size_t b = 0; b < dataq.size() / bsz; ++b) {
+            const ggml_fp16_t d = ggml_fp32_to_fp16(scale(gen));
+            memcpy(&dataq[b * bsz], &d, sizeof(d));
+            if (tensor->type == GGML_TYPE_MOSAIC_Q3_A128) {
+                const ggml_fp16_t m = ggml_fp32_to_fp16(offs(gen));
+                memcpy(&dataq[b * bsz + sizeof(d)], &m, sizeof(m));
+            }
+        }
+        ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
     } else if (ggml_is_quantized(tensor->type) || tensor->type == GGML_TYPE_F8_E4M3 || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
 
@@ -10554,6 +10573,12 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
 };
 
+// Mosaic types: CPU only, no quantizer (init_tensor_uniform writes random codes), so only MUL_MAT is tested
+static const ggml_type mosaic_types[] = {
+    GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128,
+    GGML_TYPE_MOSAIC_Q1_V128, GGML_TYPE_MOSAIC_Q2_V128, GGML_TYPE_MOSAIC_Q3_V128,
+};
+
 static const ggml_type base_types[] = {
     GGML_TYPE_F32, GGML_TYPE_F16,
     GGML_TYPE_Q8_0, // for I8MM tests
@@ -11892,6 +11917,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
+
+    // Mosaic types (no quantizer, random codes): mat-vec, small batches (decode-once path) and prompt-sized
+    // batches (interleaved path, n >= 16), odd tails, src1 broadcast and batched src0
+    for (ggml_type type_a : mosaic_types) {
+        for (int n : {1, 2, 5, 8, 15, 16, 17, 37, 64}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 4096, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  16,   3,   256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  48,  19,   512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200, 512,  4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64,  33, 12288, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  32,  24,  1024, {1, 1}, {3, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  32,  24,  1024, {2, 1}, {1, 1}));
+    }
 
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {
@@ -13510,6 +13549,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));
+    }
+
+    // Mosaic prompt processing (n = 512) and decode (n = 1) at a 4096-wide layer, Q4_K for comparison
+    for (ggml_type type_a : mosaic_types) {
+        for (int n : {1, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+        }
+    }
+    for (int n : {1, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
