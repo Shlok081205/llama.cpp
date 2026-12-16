@@ -2450,6 +2450,12 @@ float ggml_mosaic_dot_scalar_ref(enum ggml_type type, int n, const void * GGML_R
 // V128 grid values are signed (|w| <= 126), so the SIMD paths use |w| . (q with the sign of w): Q8_K values are in
 // [-127, 127], a maddubs pair is at most 2 * 126 * 127 = 32004 and is widened to int32 at once (no int16 sums).
 // ---------------------------------------------------------------------------------------------
+#if defined(_MSC_VER)
+#define MOSAIC_NOINLINE __declspec(noinline)
+#else
+#define MOSAIC_NOINLINE __attribute__((noinline))
+#endif
+
 static inline bool mosaic_is_vq(enum ggml_type t) {
     return t == GGML_TYPE_MOSAIC_Q1_V128 || t == GGML_TYPE_MOSAIC_Q2_V128 || t == GGML_TYPE_MOSAIC_Q3_V128;
 }
@@ -3010,8 +3016,61 @@ static inline float mosaic_fdot_inl(const float * GGML_RESTRICT a, const float *
 #define MOSAIC_IL_SCALE(acc, G, D, s) acc = _mm512_fmadd_ps(_mm512_mul_ps(G, D), _mm512_cvtepi32_ps(s), acc)
 
 // 2 interleaved weight rows x 4 prepared src1 rows over super-blocks [s0, s1): out[r * 4 + j] += partial dot
+// V128 kernel in its own (not inlined) function, so the Q2/Q3_A128 code of ggml_mosaic_il_dot_2x4 compiles as before
+static MOSAIC_NOINLINE void mosaic_il_vq_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
+                                                 const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out) {
+    const int8_t * qp[4];
+    for (int j = 0; j < 4; ++j) {
+        qp[j]   = (const int8_t *) pre[j];
+    }
+    const size_t fb = mosaic_il_fbytes(type, n);
+    const float * f0 = (const float *) dec0;
+    const float * f1 = (const float *) dec1;
+    const uint8_t * c0 = (const uint8_t *) dec0 + fb;
+    const uint8_t * c1 = (const uint8_t *) dec1 + fb;
+    const block_q8_K * y0 = (const block_q8_K *) vys[0];
+    const block_q8_K * y1 = (const block_q8_K *) vys[1];
+    const block_q8_K * y2 = (const block_q8_K *) vys[2];
+    const block_q8_K * y3 = (const block_q8_K *) vys[3];
+    __m512 a00 = _mm512_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
+    __m512 a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+    // |w| and the sign mask of each weight vector are shared by the 4 src1 rows
+    for (int64_t S = s0; S < s1; ++S) {
+        const int64_t o = S * QK_K;
+        __m512i s00 = _mm512_setzero_si512(), s01 = s00, s02 = s00, s03 = s00;
+        __m512i s10 = s00, s11 = s00, s12 = s00, s13 = s00;
+        for (int t = 0; t < QK_K; t += 64) {
+            const __m512i W0 = _mm512_load_si512(c0 + o + t), W1 = _mm512_load_si512(c1 + o + t);
+            const __m512i A0 = _mm512_abs_epi8(W0), A1 = _mm512_abs_epi8(W1);
+            const __mmask64 N0 = _mm512_movepi8_mask(W0), N1 = _mm512_movepi8_mask(W1);
+            __m512i Q;
+            Q = _mm512_load_si512(qp[0] + o + t); s00 = mosaic_vq_dot512(s00, A0, N0, Q); s10 = mosaic_vq_dot512(s10, A1, N1, Q);
+            Q = _mm512_load_si512(qp[1] + o + t); s01 = mosaic_vq_dot512(s01, A0, N0, Q); s11 = mosaic_vq_dot512(s11, A1, N1, Q);
+            Q = _mm512_load_si512(qp[2] + o + t); s02 = mosaic_vq_dot512(s02, A0, N0, Q); s12 = mosaic_vq_dot512(s12, A1, N1, Q);
+            Q = _mm512_load_si512(qp[3] + o + t); s03 = mosaic_vq_dot512(s03, A0, N0, Q); s13 = mosaic_vq_dot512(s13, A1, N1, Q);
+        }
+        const __m512 G0 = _mm512_loadu_ps(f0 + 16 * S), G1 = _mm512_loadu_ps(f1 + 16 * S);
+        const __m512 D0 = _mm512_set1_ps(y0[S].d), D1 = _mm512_set1_ps(y1[S].d), D2 = _mm512_set1_ps(y2[S].d), D3 = _mm512_set1_ps(y3[S].d);
+        MOSAIC_IL_SCALE(a00, G0, D0, s00); MOSAIC_IL_SCALE(a01, G0, D1, s01); MOSAIC_IL_SCALE(a02, G0, D2, s02); MOSAIC_IL_SCALE(a03, G0, D3, s03);
+        MOSAIC_IL_SCALE(a10, G1, D0, s10); MOSAIC_IL_SCALE(a11, G1, D1, s11); MOSAIC_IL_SCALE(a12, G1, D2, s12); MOSAIC_IL_SCALE(a13, G1, D3, s13);
+    }
+    const float inv = mosaic_vq_inv_scale(type);
+    out[0] += mosaic_hsum_ps512(a00) * inv;
+    out[1] += mosaic_hsum_ps512(a01) * inv;
+    out[2] += mosaic_hsum_ps512(a02) * inv;
+    out[3] += mosaic_hsum_ps512(a03) * inv;
+    out[4] += mosaic_hsum_ps512(a10) * inv;
+    out[5] += mosaic_hsum_ps512(a11) * inv;
+    out[6] += mosaic_hsum_ps512(a12) * inv;
+    out[7] += mosaic_hsum_ps512(a13) * inv;
+}
+
 void ggml_mosaic_il_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
                             const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out) {
+    if (mosaic_is_vq(type)) {
+        mosaic_il_vq_dot_2x4(type, n, s0, s1, dec0, dec1, vys, pre, out);
+        return;
+    }
     const int64_t nS = n / QK_K, bpS = QK_K / mosaic_qk(type);
     const int64_t b0 = s0 * bpS, nbs = (s1 - s0) * bpS;   // weight blocks of this range
     const size_t qstr = ((size_t) n + 63) & ~(size_t) 63;
@@ -3032,38 +3091,6 @@ void ggml_mosaic_il_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t 
     const block_q8_K * y3 = (const block_q8_K *) vys[3];
     __m512 a00 = _mm512_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
     __m512 a10 = a00, a11 = a00, a12 = a00, a13 = a00;
-    if (mosaic_is_vq(type)) {
-        // |w| and the sign mask of each weight vector are shared by the 4 src1 rows
-        for (int64_t S = s0; S < s1; ++S) {
-            const int64_t o = S * QK_K;
-            __m512i s00 = _mm512_setzero_si512(), s01 = s00, s02 = s00, s03 = s00;
-            __m512i s10 = s00, s11 = s00, s12 = s00, s13 = s00;
-            for (int t = 0; t < QK_K; t += 64) {
-                const __m512i W0 = _mm512_load_si512(c0 + o + t), W1 = _mm512_load_si512(c1 + o + t);
-                const __m512i A0 = _mm512_abs_epi8(W0), A1 = _mm512_abs_epi8(W1);
-                const __mmask64 N0 = _mm512_movepi8_mask(W0), N1 = _mm512_movepi8_mask(W1);
-                __m512i Q;
-                Q = _mm512_load_si512(qp[0] + o + t); s00 = mosaic_vq_dot512(s00, A0, N0, Q); s10 = mosaic_vq_dot512(s10, A1, N1, Q);
-                Q = _mm512_load_si512(qp[1] + o + t); s01 = mosaic_vq_dot512(s01, A0, N0, Q); s11 = mosaic_vq_dot512(s11, A1, N1, Q);
-                Q = _mm512_load_si512(qp[2] + o + t); s02 = mosaic_vq_dot512(s02, A0, N0, Q); s12 = mosaic_vq_dot512(s12, A1, N1, Q);
-                Q = _mm512_load_si512(qp[3] + o + t); s03 = mosaic_vq_dot512(s03, A0, N0, Q); s13 = mosaic_vq_dot512(s13, A1, N1, Q);
-            }
-            const __m512 G0 = _mm512_loadu_ps(f0 + 16 * S), G1 = _mm512_loadu_ps(f1 + 16 * S);
-            const __m512 D0 = _mm512_set1_ps(y0[S].d), D1 = _mm512_set1_ps(y1[S].d), D2 = _mm512_set1_ps(y2[S].d), D3 = _mm512_set1_ps(y3[S].d);
-            MOSAIC_IL_SCALE(a00, G0, D0, s00); MOSAIC_IL_SCALE(a01, G0, D1, s01); MOSAIC_IL_SCALE(a02, G0, D2, s02); MOSAIC_IL_SCALE(a03, G0, D3, s03);
-            MOSAIC_IL_SCALE(a10, G1, D0, s10); MOSAIC_IL_SCALE(a11, G1, D1, s11); MOSAIC_IL_SCALE(a12, G1, D2, s12); MOSAIC_IL_SCALE(a13, G1, D3, s13);
-        }
-        const float inv = mosaic_vq_inv_scale(type);
-        out[0] += mosaic_hsum_ps512(a00) * inv;
-        out[1] += mosaic_hsum_ps512(a01) * inv;
-        out[2] += mosaic_hsum_ps512(a02) * inv;
-        out[3] += mosaic_hsum_ps512(a03) * inv;
-        out[4] += mosaic_hsum_ps512(a10) * inv;
-        out[5] += mosaic_hsum_ps512(a11) * inv;
-        out[6] += mosaic_hsum_ps512(a12) * inv;
-        out[7] += mosaic_hsum_ps512(a13) * inv;
-        return;
-    }
     if (type == GGML_TYPE_MOSAIC_Q3_A128) {
         for (int64_t S = s0; S < s1; ++S) {
             const int64_t o = S * QK_K;
@@ -3195,8 +3222,49 @@ static inline void mosaic_il_vq_2x2(const uint8_t * GGML_RESTRICT c0, const uint
 }
 
 // 2 interleaved weight rows x 4 prepared src1 rows over super-blocks [s0, s1): out[r * 4 + j] += partial dot
+// V128 kernel in its own (not inlined) function, so the Q2/Q3_A128 code of ggml_mosaic_il_dot_2x4 compiles as before
+static MOSAIC_NOINLINE void mosaic_il_vq_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
+                                                 const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out) {
+    const int8_t * qp[4];
+    const block_q8_K * y[4];
+    for (int j = 0; j < 4; ++j) {
+        qp[j]   = (const int8_t *) pre[j];
+        y[j]    = (const block_q8_K *) vys[j];
+    }
+    const size_t fb = mosaic_il_fbytes(type, n);
+    const float * f0 = (const float *) dec0;
+    const float * f1 = (const float *) dec1;
+    const uint8_t * c0 = (const uint8_t *) dec0 + fb;
+    const uint8_t * c1 = (const uint8_t *) dec1 + fb;
+    __m256 a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
+    __m256 a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+    for (int64_t S = s0; S < s1; ++S) {
+        const int64_t o = S * QK_K;
+        const __m256 D0 = _mm256_set1_ps(y[0][S].d), D1 = _mm256_set1_ps(y[1][S].d);
+        const __m256 D2 = _mm256_set1_ps(y[2][S].d), D3 = _mm256_set1_ps(y[3][S].d);
+        for (int h = 0; h < 2; ++h) {
+            const __m256 G0 = _mm256_loadu_ps(f0 + 16 * S + 8 * h), G1 = _mm256_loadu_ps(f1 + 16 * S + 8 * h);
+            mosaic_il_vq_2x2(c0 + o, c1 + o, qp[0] + o, qp[1] + o, h, G0, G1, D0, D1, &a00, &a01, &a10, &a11);
+            mosaic_il_vq_2x2(c0 + o, c1 + o, qp[2] + o, qp[3] + o, h, G0, G1, D2, D3, &a02, &a03, &a12, &a13);
+        }
+    }
+    const float inv = mosaic_vq_inv_scale(type);
+    out[0] += mosaic_hsum_ps(a00) * inv;
+    out[1] += mosaic_hsum_ps(a01) * inv;
+    out[2] += mosaic_hsum_ps(a02) * inv;
+    out[3] += mosaic_hsum_ps(a03) * inv;
+    out[4] += mosaic_hsum_ps(a10) * inv;
+    out[5] += mosaic_hsum_ps(a11) * inv;
+    out[6] += mosaic_hsum_ps(a12) * inv;
+    out[7] += mosaic_hsum_ps(a13) * inv;
+}
+
 void ggml_mosaic_il_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
                             const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out) {
+    if (mosaic_is_vq(type)) {
+        mosaic_il_vq_dot_2x4(type, n, s0, s1, dec0, dec1, vys, pre, out);
+        return;
+    }
     const int64_t nS = n / QK_K, bpS = QK_K / mosaic_qk(type);
     const int64_t b0 = s0 * bpS, nbs = (s1 - s0) * bpS;
     const size_t qstr = ((size_t) n + 63) & ~(size_t) 63;
@@ -3215,28 +3283,6 @@ void ggml_mosaic_il_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t 
     const uint8_t * c1 = (const uint8_t *) dec1 + fb;
     __m256 a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
     __m256 a10 = a00, a11 = a00, a12 = a00, a13 = a00;
-    if (mosaic_is_vq(type)) {
-        for (int64_t S = s0; S < s1; ++S) {
-            const int64_t o = S * QK_K;
-            const __m256 D0 = _mm256_set1_ps(y[0][S].d), D1 = _mm256_set1_ps(y[1][S].d);
-            const __m256 D2 = _mm256_set1_ps(y[2][S].d), D3 = _mm256_set1_ps(y[3][S].d);
-            for (int h = 0; h < 2; ++h) {
-                const __m256 G0 = _mm256_loadu_ps(f0 + 16 * S + 8 * h), G1 = _mm256_loadu_ps(f1 + 16 * S + 8 * h);
-                mosaic_il_vq_2x2(c0 + o, c1 + o, qp[0] + o, qp[1] + o, h, G0, G1, D0, D1, &a00, &a01, &a10, &a11);
-                mosaic_il_vq_2x2(c0 + o, c1 + o, qp[2] + o, qp[3] + o, h, G0, G1, D2, D3, &a02, &a03, &a12, &a13);
-            }
-        }
-        const float inv = mosaic_vq_inv_scale(type);
-        out[0] += mosaic_hsum_ps(a00) * inv;
-        out[1] += mosaic_hsum_ps(a01) * inv;
-        out[2] += mosaic_hsum_ps(a02) * inv;
-        out[3] += mosaic_hsum_ps(a03) * inv;
-        out[4] += mosaic_hsum_ps(a10) * inv;
-        out[5] += mosaic_hsum_ps(a11) * inv;
-        out[6] += mosaic_hsum_ps(a12) * inv;
-        out[7] += mosaic_hsum_ps(a13) * inv;
-        return;
-    }
     if (type == GGML_TYPE_MOSAIC_Q3_A128) {
         for (int64_t S = s0; S < s1; ++S) {
             const int64_t o = S * QK_K;
