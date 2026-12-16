@@ -1276,7 +1276,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // Mosaic types with several src1 rows (prompt processing, speculative verification): decode
     // each weight row once per chunk and reuse it for every src1 row, instead of unpacking the
     // 2/3-bit codes again for each (row, column) pair. Exact same integer sums as vec_dot.
-    const size_t mosaic_dec = ggml_mosaic_decoded_size(type, ne00);
+    // (off for use_ref: the reference backend of test-backend-ops then checks these paths against per-pair vec_dot)
+    const size_t mosaic_dec = params->use_ref ? 0 : ggml_mosaic_decoded_size(type, ne00);
     if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
         // AVX-512 / AVX2: interleaved rows x src1 rows prepared once per matmul (see ggml_compute_forward_mul_mat)
         const size_t  stride = (ggml_mosaic_il_size(type, ne00) + 63) & ~(size_t) 63;
@@ -1581,7 +1582,7 @@ UseGgmlGemm1:;
 UseGgmlGemm2:;
 #endif
 
-    if (ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
+    if (!params->use_ref && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
         const size_t  rs   = ggml_row_size(vec_dot_type, ne10);
         const size_t  cb   = ggml_mosaic_il_col_bytes(src0->type, ne00);
         const int64_t ncol = ne11 * ne12;
@@ -1613,7 +1614,7 @@ UseGgmlGemm2:;
     int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
     // Mosaic: a chunk decodes its weight rows once for all its src1 rows, so use many rows x a wide src1 tile
-    if (ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
+    if (!params->use_ref && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
         const int64_t mr = ggml_mosaic_chunk_rows(src0->type, ne00);
         nchunk0 = (nr0 + mr - 1) / mr;
         nchunk1 = (nr1 + 255) / 256;
