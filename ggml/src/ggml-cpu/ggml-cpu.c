@@ -431,9 +431,9 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
-    [GGML_TYPE_MOSAIC_V1] = {
+    [GGML_TYPE_MOSAIC_Q1_V128] = {
         .from_float               = NULL,
-        .vec_dot                  = ggml_vec_dot_mosaic_v1_q8_K,
+        .vec_dot                  = ggml_vec_dot_mosaic_q1_v128_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },

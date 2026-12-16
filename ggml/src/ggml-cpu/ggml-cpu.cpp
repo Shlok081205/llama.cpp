@@ -456,7 +456,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16;
             }
             // Mosaic vec_dot reads Q8_K activations: rows must be whole 256-value blocks
-            if ((src0->type == GGML_TYPE_MOSAIC_Q2_G64 || src0->type == GGML_TYPE_MOSAIC_Q2_G128 || src0->type == GGML_TYPE_MOSAIC_Q3_A128 || src0->type == GGML_TYPE_MOSAIC_V1) &&
+            if ((src0->type == GGML_TYPE_MOSAIC_Q2_G64 || src0->type == GGML_TYPE_MOSAIC_Q2_G128 || src0->type == GGML_TYPE_MOSAIC_Q3_A128 || src0->type == GGML_TYPE_MOSAIC_Q1_V128) &&
                 src0->ne[0] % 256 != 0) {
                 return false;
             }

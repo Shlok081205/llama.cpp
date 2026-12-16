@@ -227,15 +227,15 @@ typedef struct {
 } block_mosaic_q3_a128;
 static_assert(sizeof(block_mosaic_q3_a128) == sizeof(ggml_half2) + (QK_MOSAIC_Q3_A128 * 3) / 8, "wrong mosaic_q3_a128 block size/padding");
 
-// Mosaic V1: 1.625 bpw vector codebook. 32 six-bit indices per 128 weights, packed 4 per 3 bytes LSB-first
-// (word = i0 | i1<<6 | i2<<12 | i3<<18). Index i selects mosaic_v1_grid[4*i .. 4*i+3] (int8, scale 1/32):
-// w = d * grid / 32. The grid is a k-means codebook of N(0, I) in 4 dims (Mosaic src/quantization/mosaic_v1.py).
-#define QK_MOSAIC_V1 128
+// Mosaic Q1_V128: 1.625 bpw vector codebook. 32 six-bit indices per 128 weights, packed 4 per 3 bytes LSB-first
+// (word = i0 | i1<<6 | i2<<12 | i3<<18). Index i selects mosaic_q1_v128_grid[4*i .. 4*i+3] (int8, scale 1/32):
+// w = d * grid / 32. The grid is a k-means codebook of N(0, I) in 4 dims (Mosaic src/quantization/mosaic_q1_v128.py).
+#define QK_MOSAIC_Q1_V128 128
 typedef struct {
     ggml_half d;                         // scale
-    uint8_t qs[(QK_MOSAIC_V1 / 4) * 6 / 8]; // 32 x 6-bit codebook indices (24 bytes)
-} block_mosaic_v1;
-static_assert(sizeof(block_mosaic_v1) == sizeof(ggml_half) + 24, "wrong mosaic_v1 block size/padding");
+    uint8_t qs[(QK_MOSAIC_Q1_V128 / 4) * 6 / 8]; // 32 x 6-bit codebook indices (24 bytes)
+} block_mosaic_q1_v128;
+static_assert(sizeof(block_mosaic_q1_v128) == sizeof(ggml_half) + 24, "wrong mosaic_q1_v128 block size/padding");
 
 #define QK4_0 32
 typedef struct {
@@ -1178,8 +1178,8 @@ GGML_TABLE_END()
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
 #if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
-#define NGRID_MOSAIC_V1 64
-GGML_TABLE_BEGIN(int8_t, mosaic_v1_grid, 4 * NGRID_MOSAIC_V1)
+#define NGRID_MOSAIC_Q1_V128 64
+GGML_TABLE_BEGIN(int8_t, mosaic_q1_v128_grid, 4 * NGRID_MOSAIC_Q1_V128)
      -62,    1,  -24,   13,  -61,   -5,    7,  -25,  -55,  -30,   22,   14,  -53,   53,   -3,    0,
      -46,   18,   17,   39,  -45,   18,   46,   -2,  -44,    3,  -38,  -38,  -39,  -43,  -28,    0,
      -39,  -20,  -17,   55,  -35,   31,  -48,    6,  -32,  -52,    7,  -33,  -31,   20,   -2,   -2,
