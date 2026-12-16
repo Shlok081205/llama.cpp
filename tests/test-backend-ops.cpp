@@ -10611,7 +10611,7 @@ static const ggml_type other_types[] = {
 
 // Mosaic vector-codebook types. Kept out of all_types: they have no from_float (CPY/SET_ROWS) and no ggml
 // quantizer, so they get their own GET_ROWS / MUL_MAT / MUL_MAT_ID cases below.
-static const ggml_type mosaic_types[] = {
+static const ggml_type mosaic_vq_types[] = {
     GGML_TYPE_MOSAIC_Q1_V128,
     GGML_TYPE_MOSAIC_Q2_V128,
     GGML_TYPE_MOSAIC_Q3_V128,
@@ -10816,7 +10816,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {1, 3, 257}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, n, 5, 3, 1, 1, false));
     }
-    for (ggml_type type : mosaic_types) {
+    for (ggml_type type : mosaic_vq_types) {
         for (int b : {1, 7}) {
             for (bool v : {false, true}) {
                 test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v));
