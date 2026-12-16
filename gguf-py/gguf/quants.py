@@ -1516,7 +1516,7 @@ class MOSAIC_Q2_V128(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q2_V128):
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
         d, qs = np.hsplit(blocks, [2])
-        d = d.view(np.float16).astype(np.float32) / 44.0
+        d = d.view(np.float16).astype(np.float32) * np.float32(1.0 / 44)  # as ggml: d * (1.0f/44) * g
         return (d * cls.grid[qs.astype(np.int64)].reshape(n_blocks, 128).astype(np.float32)).reshape(n_blocks, 128)
 
 
@@ -1528,7 +1528,7 @@ class MOSAIC_Q3_V128(__Quant, qtype=GGMLQuantizationType.MOSAIC_Q3_V128):
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
         d, qs = np.hsplit(blocks, [2])
-        d = d.view(np.float16).astype(np.float32) / 47.0
+        d = d.view(np.float16).astype(np.float32) * np.float32(1.0 / 47)  # as ggml: d * (1.0f/47) * g
         q = qs.astype(np.uint32).reshape(n_blocks, 16, 3)
         word = q[..., 0] | (q[..., 1] << 8) | (q[..., 2] << 16)
         idx = np.stack([(word >> s) & 0x3F for s in (0, 6, 12, 18)], axis=-1).reshape(n_blocks, 64)
