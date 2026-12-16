@@ -1511,3 +1511,81 @@ static __device__ __forceinline__ float vec_dot_mosaic_q3_a128_q8_1(
     const float2 ds8 = __half22float2(bq8_1[iqs].ds);
     return dm.x * ds8.x * (float) sumi + (dm.y - 4.0f * dm.x) * ds8.y;
 }
+
+// Mosaic V128 vector codebooks vs q8_1. qk = 128, qi = 4, vdr = 1: each call handles one 32-weight sub-block
+// (iqs = 0..3) against bq8_1[iqs]. Block sizes are 26/34/50 bytes with qs at offset 2, so qs is only 2-byte aligned:
+// it is read with uint16 loads (get_int_b2). The device codebooks are 4-byte aligned (ggml-common.h), so a 4-dim
+// int8 code is one int load and two 2-dim codes are two uint16 loads.
+
+#define VDR_MOSAIC_Q1_V128_Q8_1_MMVQ 1
+#define VDR_MOSAIC_Q2_V128_Q8_1_MMVQ 1
+#define VDR_MOSAIC_Q3_V128_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_mosaic_q1_v128_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q1_v128 * bq = (const block_mosaic_q1_v128 *) vbq + kbx;
+    const int * grid = (const int *) mosaic_q1_v128_grid;
+
+    // 8 six-bit indices = 6 bytes at qs[6*iqs], LSB-first.
+    const uint16_t * q16 = (const uint16_t *) bq->qs + 3 * iqs;
+    const uint32_t w0 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+    const uint32_t w1 = (uint32_t) q16[2];
+
+    const uint32_t idx[8] = {
+        w0, w0 >> 6, w0 >> 12, w0 >> 18, w0 >> 24, (w0 >> 30) | (w1 << 2), w1 >> 4, w1 >> 10,
+    };
+
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumi = ggml_cuda_dp4a(grid[idx[k] & 0x3F], get_int_b4(bq8_1[iqs].qs, k), sumi);
+    }
+
+    const float d = __half2float(bq->d) * (1.0f / 32.0f);
+    return d * __low2float(bq8_1[iqs].ds) * (float) sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_mosaic_q2_v128_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q2_v128 * bq = (const block_mosaic_q2_v128 *) vbq + kbx;
+    const int * grid = (const int *) mosaic_q2_v128_grid;
+
+    int sumi = 0;
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const uint32_t idx4 = (uint32_t) get_int_b2(bq->qs, 2 * iqs + w); // 4 eight-bit indices
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi = ggml_cuda_dp4a(grid[(idx4 >> (8 * k)) & 0xFF], get_int_b4(bq8_1[iqs].qs, 4 * w + k), sumi);
+        }
+    }
+
+    const float d = __half2float(bq->d) * (1.0f / MOSAIC_Q2_V128_GRID_SCALE);
+    return d * __low2float(bq8_1[iqs].ds) * (float) sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_mosaic_q3_v128_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const block_mosaic_q3_v128 * bq = (const block_mosaic_q3_v128 *) vbq + kbx;
+    const uint16_t * grid = (const uint16_t *) mosaic_q3_v128_grid;
+
+    // 16 six-bit indices = 12 bytes at qs[12*iqs], LSB-first; each 12-bit chunk holds the two 2-dim codes
+    // that cover 4 consecutive weights (one q8_1 int).
+    const uint32_t w0 = (uint32_t) get_int_b2(bq->qs, 3 * iqs + 0);
+    const uint32_t w1 = (uint32_t) get_int_b2(bq->qs, 3 * iqs + 1);
+    const uint32_t w2 = (uint32_t) get_int_b2(bq->qs, 3 * iqs + 2);
+
+    const uint32_t chunk[8] = {
+        w0, w0 >> 12, (w0 >> 24) | (w1 << 8), w1 >> 4, w1 >> 16, (w1 >> 28) | (w2 << 4), w2 >> 8, w2 >> 20,
+    };
+
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t g = (uint32_t) grid[chunk[k] & 0x3F] | ((uint32_t) grid[(chunk[k] >> 6) & 0x3F] << 16);
+        sumi = ggml_cuda_dp4a((int) g, get_int_b4(bq8_1[iqs].qs, k), sumi);
+    }
+
+    const float d = __half2float(bq->d) * (1.0f / MOSAIC_Q3_V128_GRID_SCALE);
+    return d * __low2float(bq8_1[iqs].ds) * (float) sumi;
+}

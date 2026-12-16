@@ -79,6 +79,41 @@ static __device__ __forceinline__ void dequantize_mosaic_q3_a128(const void * vx
     v.y = (float) c1 * dm.x + dm.y;
 }
 
+// Mosaic V128 vector codebooks. iqs is the (even) index of the first of the two output weights inside the
+// 128-weight block. The scale is computed as d * (1/GRID_SCALE) first and then multiplied by the int8 grid value,
+// matching dequantize_row_mosaic_*_v128 in ggml-quants.c bit for bit.
+
+// 6-bit index c of an LSB-first bitstream packed 4 per 3 bytes (word = i0 | i1<<6 | i2<<12 | i3<<18).
+static __device__ __forceinline__ int mosaic_v128_index6(const uint8_t * qs, const int c) {
+    const uint8_t * p = qs + 3 * (c >> 2);
+    const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+    return (w >> (6 * (c & 3))) & 0x3F;
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q1_v128(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q1_v128 * x = (const block_mosaic_q1_v128 *) vx;
+    const float d = __half2float(x[ib].d) * (1.0f / 32.0f);
+    const int8_t * g = mosaic_q1_v128_grid + 4 * mosaic_v128_index6(x[ib].qs, iqs >> 2) + (iqs & 3);
+    v.x = d * (float) g[0];
+    v.y = d * (float) g[1];
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q2_v128(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q2_v128 * x = (const block_mosaic_q2_v128 *) vx;
+    const float d = __half2float(x[ib].d) * (1.0f / MOSAIC_Q2_V128_GRID_SCALE);
+    const int8_t * g = mosaic_q2_v128_grid + 4 * x[ib].qs[iqs >> 2] + (iqs & 3);
+    v.x = d * (float) g[0];
+    v.y = d * (float) g[1];
+}
+
+static __device__ __forceinline__ void dequantize_mosaic_q3_v128(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mosaic_q3_v128 * x = (const block_mosaic_q3_v128 *) vx;
+    const float d = __half2float(x[ib].d) * (1.0f / MOSAIC_Q3_V128_GRID_SCALE);
+    const int8_t * g = mosaic_q3_v128_grid + 2 * mosaic_v128_index6(x[ib].qs, iqs >> 1);
+    v.x = d * (float) g[0];
+    v.y = d * (float) g[1];
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

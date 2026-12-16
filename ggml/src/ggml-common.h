@@ -108,6 +108,15 @@ typedef sycl::half2 ggml_half2;
 #define QI_MOSAIC_Q3_A128 (QK_MOSAIC_Q3_A128 / 32)
 #define QR_MOSAIC_Q3_A128 1
 
+#define QI_MOSAIC_Q1_V128 (QK_MOSAIC_Q1_V128 / 32)
+#define QR_MOSAIC_Q1_V128 1
+
+#define QI_MOSAIC_Q2_V128 (QK_MOSAIC_Q2_V128 / 32)
+#define QR_MOSAIC_Q2_V128 1
+
+#define QI_MOSAIC_Q3_V128 (QK_MOSAIC_Q3_V128 / 32)
+#define QR_MOSAIC_Q3_V128 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -1198,9 +1207,16 @@ GGML_TABLE_END()
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
+// Mosaic vector codebooks are also compiled for CUDA/HIP/MUSA. There the tables are 4-byte aligned so the
+// mmvq kernels can load a whole 4-dim code (or two 2-dim codes) as one int.
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_CUDA) || defined(GGML_COMMON_IMPL_HIP) || defined(GGML_COMMON_IMPL_MUSA)
+#if defined(GGML_COMMON_IMPL_CUDA) || defined(GGML_COMMON_IMPL_HIP) || defined(GGML_COMMON_IMPL_MUSA)
+#define GGML_MOSAIC_TABLE_BEGIN(type, name, size) static const __device__ __align__(4) type name[size] = {
+#else
+#define GGML_MOSAIC_TABLE_BEGIN(type, name, size) GGML_TABLE_BEGIN(type, name, size)
+#endif
 #define NGRID_MOSAIC_Q1_V128 64
-GGML_TABLE_BEGIN(int8_t, mosaic_q1_v128_grid, 4 * NGRID_MOSAIC_Q1_V128)
+GGML_MOSAIC_TABLE_BEGIN(int8_t, mosaic_q1_v128_grid, 4 * NGRID_MOSAIC_Q1_V128)
      -62,    1,  -24,   13,  -61,   -5,    7,  -25,  -55,  -30,   22,   14,  -53,   53,   -3,    0,
      -46,   18,   17,   39,  -45,   18,   46,   -2,  -44,    3,  -38,  -38,  -39,  -43,  -28,    0,
      -39,  -20,  -17,   55,  -35,   31,  -48,    6,  -32,  -52,    7,  -33,  -31,   20,   -2,   -2,
@@ -1221,7 +1237,7 @@ GGML_TABLE_END()
 
 // Mosaic Q2_V128 codebook: 256 x 4 int8 (scale 1/44), Mosaic src/quantization/vq_grids/q2_v_d4k256.npz
 #define NGRID_MOSAIC_Q2_V128 256
-GGML_TABLE_BEGIN(int8_t, mosaic_q2_v128_grid, 4 * NGRID_MOSAIC_Q2_V128)
+GGML_MOSAIC_TABLE_BEGIN(int8_t, mosaic_q2_v128_grid, 4 * NGRID_MOSAIC_Q2_V128)
     -114,    6,  -28,  -19, -103,  -19,   30,   16, -101,    5,  -23,   42,  -99,  -55,  -36,   16,
      -99,  -35,   19,  -39,  -96,   15,   59,  -14,  -93,   58,   12,   11,  -91,   24,   37,   58,
      -87,   34,   -3,  -50,  -81,  -49,   12,   49,  -76,  -19,  -38,  -72,  -76,    0,  -76,   -5,
@@ -1290,7 +1306,7 @@ GGML_TABLE_END()
 
 // Mosaic Q3_V128 codebook: 64 x 2 int8 (scale 1/47), Mosaic src/quantization/vq_grids/q3_v_d2k64.npz
 #define NGRID_MOSAIC_Q3_V128 64
-GGML_TABLE_BEGIN(int8_t, mosaic_q3_v128_grid, 2 * NGRID_MOSAIC_Q3_V128)
+GGML_MOSAIC_TABLE_BEGIN(int8_t, mosaic_q3_v128_grid, 2 * NGRID_MOSAIC_Q3_V128)
     -123,  -35, -118,   21, -109,   75,  -90,  -91,  -89,  -14,  -83,  -48,  -80,   15,  -78,   49,
      -64,   89,  -61,  -13,  -56,  -40,  -55,   33,  -54,  -71,  -53,   10,  -46,   64,  -39, -114,
      -39,  126,  -36,  -25,  -35,   -3,  -33,   43,  -32,  -51,  -32,   21,  -24,  -79,  -19,   91,
@@ -1300,7 +1316,10 @@ GGML_TABLE_BEGIN(int8_t, mosaic_q3_v128_grid, 2 * NGRID_MOSAIC_Q3_V128)
       40,  -45,   44,  -14,   50,   33,   61,    5,   62,  -27,   63, -107,   63,  -61,   64,   62,
       68,  106,   78,   30,   86,   -5,   88,  -38,  103,  -76,  105,   67,  114,   22,  125,  -24
 GGML_TABLE_END()
+#undef GGML_MOSAIC_TABLE_BEGIN
+#endif
 
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

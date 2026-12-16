@@ -1271,6 +1271,30 @@ struct ggml_cuda_type_traits<GGML_TYPE_MOSAIC_Q3_A128> {
     static constexpr int bs = sizeof(block_mosaic_q3_a128);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MOSAIC_Q1_V128> {
+    static constexpr int qk = QK_MOSAIC_Q1_V128;
+    static constexpr int qr = QR_MOSAIC_Q1_V128;
+    static constexpr int qi = QI_MOSAIC_Q1_V128;
+    static constexpr int bs = sizeof(block_mosaic_q1_v128);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MOSAIC_Q2_V128> {
+    static constexpr int qk = QK_MOSAIC_Q2_V128;
+    static constexpr int qr = QR_MOSAIC_Q2_V128;
+    static constexpr int qi = QI_MOSAIC_Q2_V128;
+    static constexpr int bs = sizeof(block_mosaic_q2_v128);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MOSAIC_Q3_V128> {
+    static constexpr int qk = QK_MOSAIC_Q3_V128;
+    static constexpr int qr = QR_MOSAIC_Q3_V128;
+    static constexpr int qi = QI_MOSAIC_Q3_V128;
+    static constexpr int bs = sizeof(block_mosaic_q3_v128);
+};
+
 //////////////////////
 
 struct ggml_cuda_device_info {

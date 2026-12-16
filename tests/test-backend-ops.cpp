@@ -75,8 +75,56 @@ static int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
+// Mosaic types have no ggml quantizer (codes come from the Mosaic pipeline), so tensors are filled with random
+// code bytes (every index value is a valid codebook entry) and a random finite fp16 scale per block.
+static bool is_mosaic_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_MOSAIC_Q2_G64:
+        case GGML_TYPE_MOSAIC_Q2_G128:
+        case GGML_TYPE_MOSAIC_Q3_A128:
+        case GGML_TYPE_MOSAIC_Q1_V128:
+        case GGML_TYPE_MOSAIC_Q2_V128:
+        case GGML_TYPE_MOSAIC_Q3_V128:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void init_tensor_mosaic(ggml_tensor * tensor) {
+    const size_t nels = ggml_nelements(tensor);
+    GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
+    const size_t n_blocks = nels / ggml_blck_size(tensor->type);
+    const size_t bs       = ggml_type_size(tensor->type);
+
+    std::mt19937 gen(std::random_device{}());
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> scale_dist(0.01f, 0.1f);
+
+    std::vector<uint8_t> dataq(n_blocks * bs);
+    for (auto & b : dataq) {
+        b = (uint8_t) byte_dist(gen);
+    }
+    for (size_t i = 0; i < n_blocks; i++) {
+        uint8_t * blk = dataq.data() + i * bs;
+        const float sign = byte_dist(gen) & 1 ? -1.0f : 1.0f;
+        const ggml_fp16_t d = ggml_fp32_to_fp16(sign * scale_dist(gen));
+        memcpy(blk, &d, sizeof(d));
+        if (tensor->type == GGML_TYPE_MOSAIC_Q3_A128) {
+            // dm = (d, m): asymmetric min in the second half
+            const ggml_fp16_t m = ggml_fp32_to_fp16(-4.0f * scale_dist(gen));
+            memcpy(blk + sizeof(d), &m, sizeof(m));
+        }
+    }
+    ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
+}
+
 static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     if (ggml_is_empty(tensor)) {
+        return;
+    }
+    if (is_mosaic_type(tensor->type)) {
+        init_tensor_mosaic(tensor);
         return;
     }
 
@@ -10536,6 +10584,14 @@ static const ggml_type other_types[] = {
     GGML_TYPE_BF16,
 };
 
+// Mosaic vector-codebook types. Kept out of all_types: they have no from_float (CPY/SET_ROWS) and no ggml
+// quantizer, so they get their own GET_ROWS / MUL_MAT / MUL_MAT_ID cases below.
+static const ggml_type mosaic_types[] = {
+    GGML_TYPE_MOSAIC_Q1_V128,
+    GGML_TYPE_MOSAIC_Q2_V128,
+    GGML_TYPE_MOSAIC_Q3_V128,
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -10734,6 +10790,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int n : {1, 3, 257}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, n, 5, 3, 1, 1, false));
+    }
+    for (ggml_type type : mosaic_types) {
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v));
+            }
+        }
+        // n <= 8: mmvq; larger n: dequantize + cuBLAS on CUDA. k % 256 == 0: the CPU reference quantizes
+        // activations to q8_K and does not support other k for Mosaic types.
+        for (int k : {256, 512, 1280}) {
+            for (int n : {1, 2, 3, 4, 5, 8, 9, 16, 64}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, n, k, {1, 1}, {1, 1}));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, 1, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, 1, 256, {2, 3}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, 4, 256, {2, 3}, {1, 1}));
+        for (int n : {1, 32}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 64, n, 256));
+        }
     }
     for (ggml_type type : all_types) {
         for (int b : {1, 7}) {
