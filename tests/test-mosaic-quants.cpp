@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <random>
 #include <vector>
 
@@ -172,6 +173,39 @@ static int test_mul_mat(ggml_type type, int n, int rows, int batch, int threads,
     return ok ? 0 : 1;
 }
 
+// 4) speed: one vec_dot over a 4096-wide row (ns per call); informational, never fails
+static void bench_vec_dot(ggml_type type, std::mt19937 & rng) {
+    const auto * tt  = ggml_get_type_traits(type);
+    const auto * ttc = ggml_get_type_traits_cpu(type);
+    const int n = 4096, rows = 512;
+    const size_t row_bytes = ggml_row_size(type, n);
+    std::vector<uint8_t> w(row_bytes * rows);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto & b : w) b = (uint8_t) byte(rng);
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < n / (int) tt->blck_size; ++i) {
+            const uint16_t d = f32_to_f16(0.01f);
+            memcpy(&w[r * row_bytes + i * tt->type_size], &d, 2);
+        }
+    }
+    std::vector<float> x(n);
+    std::uniform_real_distribution<float> act(-3.0f, 3.0f);
+    for (auto & v : x) v = act(rng);
+    std::vector<uint8_t> xq(ggml_row_size(ttc->vec_dot_type, n));
+    ggml_get_type_traits_cpu(ttc->vec_dot_type)->from_float(x.data(), xq.data(), n);
+    float sink = 0.0f, s = 0.0f;
+    const int reps = 40;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < reps; ++k) {
+        for (int r = 0; r < rows; ++r) {
+            ttc->vec_dot(n, &s, 0, &w[r * row_bytes], 0, xq.data(), 0, 1);
+            sink += s;
+        }
+    }
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / ((double) reps * rows);
+    printf("%-15s speed  n=%d  %7.1f ns/row  %6.2f GB/s weights  (%g)\n", tt->type_name, n, ns, row_bytes / ns, (double) (sink != 0.0f));
+}
+
 int main() {
     ggml_cpu_init();
     std::mt19937 rng(1234);
@@ -192,6 +226,9 @@ int main() {
         fails += test_mul_mat(t, 12288, 128, 512, 6, rng);
         fails += test_mul_mat(t, 4096, 200, 37, 6, rng);
         fails += test_mul_mat(t, 18944, 64, 33, 6, rng);
+    }
+    for (ggml_type t : {GGML_TYPE_MOSAIC_Q2_G64, GGML_TYPE_MOSAIC_Q2_G128, GGML_TYPE_MOSAIC_Q3_A128, GGML_TYPE_MOSAIC_Q1_V128, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}) {
+        bench_vec_dot(t, rng);
     }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
