@@ -52,6 +52,17 @@ set(FMA_CODE "
     }
 ")
 
+# MSVC defines no macros for the AVX-512 extensions: ask CPUID (leaf 7, ECX bit 11)
+set(AVX512_VNNI_CODE "
+    #include <intrin.h>
+    int main()
+    {
+        int r[4];
+        __cpuidex(r, 7, 0);
+        return (r[2] >> 11) & 1 ? 0 : 1;
+    }
+")
+
 macro(check_sse type flags)
     set(__FLAG_I 1)
     set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
@@ -97,4 +108,11 @@ if (NOT ${AVX512_FOUND})
     set(GGML_AVX512 OFF)
 else()
     set(GGML_AVX512 ON)
+endif()
+
+if (GGML_AVX512)
+    check_sse("AVX512_VNNI" " ")
+    if (${AVX512_VNNI_FOUND})
+        set(GGML_AVX512_VNNI ON)
+    endif()
 endif()
