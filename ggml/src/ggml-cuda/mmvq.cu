@@ -595,6 +595,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_MOSAIC_Q2_V128:
             return true;
         default:
             return false;
@@ -667,6 +668,21 @@ static __global__ void mul_mat_vec_q(
     uint32_t channel_x;
     uint32_t channel_y;
     uint32_t sample_dst;
+
+    // the weights do not depend on the previous kernel: start pulling this block's rows into L2 before waiting on it
+    if (!ids) {
+        const int    nrows  = rows_per_cuda_block == 1 ? 1 : min(rows_per_cuda_block, int(stride_col_dst) - row0);
+        const int    nbytes = nrows*stride_row_x*ggml_cuda_type_traits<type>::bs;
+        const size_t offset = (size_t) (fastdiv(blockIdx.z, sample_ratio)*stride_sample_x + (shared_expert ? 0 : fastdiv(channel_dst, channel_ratio))*stride_channel_x +
+            row0*stride_row_x) * ggml_cuda_type_traits<type>::bs;
+        const void * vgate_pf = has_fusion ? (shared_expert ? fusion.shared_gate : fusion.gate) : nullptr;
+        for (int off = 128*tid; off < nbytes; off += 128*nwarps*warp_size) {
+            ggml_cuda_prefetch_l2((const char *) vx + offset + off);
+            if (vgate_pf) {
+                ggml_cuda_prefetch_l2((const char *) vgate_pf + offset + off);
+            }
+        }
+    }
 
     ggml_cuda_pdl_sync();
     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
@@ -791,6 +807,9 @@ static __global__ void mul_mat_vec_q(
             }
         }
     }
+
+    // the weights are read: let the next kernel launch, it waits for this one in ggml_cuda_pdl_sync
+    ggml_cuda_pdl_lc();
 
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
