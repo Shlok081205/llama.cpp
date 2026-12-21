@@ -1610,6 +1610,94 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // ---------------------------------------------------------------------------------------------
 
+// Mosaic V128 vector codebooks (Q1/Q2/Q3_V128): 128 weights per block, one fp16 scale, codebook indices that
+// expand to int8 grid values. The tile uses the Q8_0 layout: the grid values as int8 and one float scale per 32
+// values (the block scale / grid scale, repeated for the block's 4 groups of 32), so the Q8_0 dot products apply.
+// Each thread expands 8 weights (2 ints); 16 threads cover one block, a warp covers the 2 blocks of a 256-wide tile row.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mosaic_v128(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+    // Instantiated for every type by ggml_cuda_mmq_get_util_funcs; only the V128 types reach it at run time.
+
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(type, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int qk              = 128;
+    constexpr int threads_per_blk = qk / 8;                  // 16 threads x 8 weights
+    constexpr int threads_per_row = (MMQ_ITER_K / qk) * threads_per_blk; // 32
+    constexpr int nrows           = warp_size / threads_per_row;
+    static_assert(nrows >= 1, "warp too small for a Mosaic V128 tile row");
+
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / threads_per_blk; // block within the tile row
+    const int t   = txi % threads_per_blk; // 8-weight group within the block
+    const int k0  = kbx * (qk / 4) + 2*t;  // first of the two ints written
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps*nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        int v0, v1;
+        float d;
+        if constexpr (type == GGML_TYPE_MOSAIC_Q2_V128) {
+            const block_mosaic_q2_v128 * bxi = (const block_mosaic_q2_v128 *) x + kbx0 + i*stride + kbx;
+            const int * grid = (const int *) mosaic_q2_v128_grid;
+            v0 = grid[bxi->qs[2*t + 0]];
+            v1 = grid[bxi->qs[2*t + 1]];
+            d  = __half2float(bxi->d) * (1.0f / MOSAIC_Q2_V128_GRID_SCALE);
+        } else if constexpr (type == GGML_TYPE_MOSAIC_Q3_V128) {
+            // 4 six-bit indices (2-dim codes) = 3 bytes, LSB-first
+            const block_mosaic_q3_v128 * bxi = (const block_mosaic_q3_v128 *) x + kbx0 + i*stride + kbx;
+            const uint16_t * grid = (const uint16_t *) mosaic_q3_v128_grid;
+            const uint8_t  * p    = bxi->qs + 3*t;
+            const uint32_t   w    = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+            v0 = (int) ((uint32_t) grid[(w >>  0) & 0x3F] | ((uint32_t) grid[(w >>  6) & 0x3F] << 16));
+            v1 = (int) ((uint32_t) grid[(w >> 12) & 0x3F] | ((uint32_t) grid[(w >> 18) & 0x3F] << 16));
+            d  = __half2float(bxi->d) * (1.0f / MOSAIC_Q3_V128_GRID_SCALE);
+        } else {
+            // 2 six-bit indices (4-dim codes) = 12 bits starting at bit 12*t, LSB-first
+            const block_mosaic_q1_v128 * bxi = (const block_mosaic_q1_v128 *) x + kbx0 + i*stride + kbx;
+            const int     * grid = (const int *) mosaic_q1_v128_grid;
+            const uint8_t * p    = bxi->qs + (3*t)/2;
+            const uint32_t  w    = ((uint32_t) p[0] | ((uint32_t) p[1] << 8)) >> (4*(t & 1));
+            v0 = grid[(w >> 0) & 0x3F];
+            v1 = grid[(w >> 6) & 0x3F];
+            d  = __half2float(bxi->d) * (1.0f / 32.0f);
+        }
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + k0 + 0] = v0;
+        x_qs[i*sram_stride + k0 + 1] = v1;
+        if (t % 4 == 0) {
+            x_df[i*sram_stride + kbx*4 + t/4] = d;
+        }
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0] = v0;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 1] = v1;
+        if (t % 4 == 0) {
+            x_df[i*(MMQ_TILE_NE_K/4) + i/4 + kbx*4 + t/4] = d;
+        }
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);

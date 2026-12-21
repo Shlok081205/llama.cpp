@@ -1520,6 +1520,7 @@ static __device__ __forceinline__ float vec_dot_mosaic_q3_a128_q8_1(
 #define VDR_MOSAIC_Q1_V128_Q8_1_MMVQ 1
 #define VDR_MOSAIC_Q2_V128_Q8_1_MMVQ 1
 #define VDR_MOSAIC_Q3_V128_Q8_1_MMVQ 1
+#define VDR_MOSAIC_V128_Q8_1_MMQ     2 // MMQ uses the Q8_0 tile and dot products (as IQ3_XXS)
 
 static __device__ __forceinline__ float vec_dot_mosaic_q1_v128_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
