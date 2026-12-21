@@ -10822,7 +10822,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, b, 1, v));
             }
         }
-        // n <= 8: mmvq; larger n: dequantize + cuBLAS on CUDA. k % 256 == 0: the CPU reference quantizes
+        // n <= 8: mmvq; larger n: MMQ on CUDA (NVIDIA Volta+). k % 256 == 0: the CPU reference quantizes
         // activations to q8_K and does not support other k for Mosaic types.
         for (int k : {256, 512, 1280}) {
             for (int n : {1, 2, 3, 4, 5, 8, 9, 16, 64}) {
@@ -10831,6 +10831,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, 1, 1024, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, 1, 256, {2, 3}, {1, 1}));
+        // full MMQ tiles, a partial last tile (ne01 = 200) and stream-k over long k (CUDA: MMQ from n > 8)
+        for (int n : {32, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 200, n, 1024, {1, 1}, {1, 1}));
+        }
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, 4, 256, {2, 3}, {1, 1}));
         for (int n : {1, 32}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 64, n, 256));
@@ -13559,6 +13564,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int n : {1, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+    }
+
+    // Qwen3-8B FFN shape (12288 x 4096), 8 batched matrices so the weights (>= 100 MB) do not fit in a 32 MB L2:
+    // decode (n = 1) then reads every weight from memory, as in the real model
+    for (ggml_type type_a : {GGML_TYPE_MOSAIC_Q2_V128, GGML_TYPE_MOSAIC_Q3_V128, GGML_TYPE_MOSAIC_Q3_A128,
+                             GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 12288, n, 4096, {8, 1}, {1, 1}));
+        }
     }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
