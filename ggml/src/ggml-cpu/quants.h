@@ -127,6 +127,13 @@ void   ggml_mosaic_il_decode_row(enum ggml_type type, int64_t n, const void * GG
 void   ggml_mosaic_il_prep_col  (enum ggml_type type, int64_t n, const void * GGML_RESTRICT vy, void * GGML_RESTRICT out);
 void   ggml_mosaic_il_dot_2x4   (enum ggml_type type, int64_t n, int64_t s0, int64_t s1, const void * GGML_RESTRICT dec0,
                                  const void * GGML_RESTRICT dec1, const void * const * vys, const void * const * pre, float * out);
+// Q2/Q3_V128 GEMM for prompt-sized batches (AVX-512 VNNI), 16 weight rows per group; group size 0 when not available
+size_t ggml_mosaic_vq_group_size  (enum ggml_type type, int64_t n);
+void   ggml_mosaic_vq_decode_group(enum ggml_type type, int64_t n, const void * GGML_RESTRICT vx, size_t nb01, int64_t nrows, void * GGML_RESTRICT out);
+void   ggml_mosaic_vq_gemm_2x4    (int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                                   const void * const * vys, const void * const * pre, float * GGML_RESTRICT out);
+void   ggml_mosaic_vq_gemm_2x8    (int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                                   const void * vy, size_t ys, const void * pre, size_t ps, float * GGML_RESTRICT out);
 
 #ifdef __cplusplus
 }

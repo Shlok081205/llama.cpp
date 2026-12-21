@@ -501,9 +501,50 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    // same result as quantize_row_q8_K_ref: max is the first value with the largest |x|, round to nearest even
+    assert(k % QK_K == 0);
+    block_q8_K * GGML_RESTRICT y = (block_q8_K *) vy;
+    const __m512 sign = _mm512_set1_ps(-0.0f);
+    for (int64_t i = 0; i < k / QK_K; ++i, x += QK_K) {
+        __m512 v[QK_K / 16];
+        __m512 am = _mm512_setzero_ps();
+        for (int j = 0; j < QK_K / 16; ++j) {
+            v[j] = _mm512_loadu_ps(x + 16 * j);
+            am = _mm512_max_ps(_mm512_andnot_ps(sign, v[j]), am);
+        }
+        const float amax = _mm512_reduce_max_ps(am);
+        if (!amax) {
+            y[i].d = 0;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
+        int j = 0;
+        __mmask16 m = 0;
+        for (; j < QK_K / 16; ++j) {
+            m = _mm512_cmp_ps_mask(_mm512_andnot_ps(sign, v[j]), _mm512_set1_ps(amax), _CMP_EQ_OQ);
+            if (m) {
+                break;
+            }
+        }
+        int l = 0;
+        while (!((m >> l) & 1)) {
+            ++l;
+        }
+        const float iscale = -127.f / x[16 * j + l];
+        const __m512 vs = _mm512_set1_ps(iscale);
+        for (j = 0; j < QK_K / 16; ++j) {
+            const __m512i q = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(vs, v[j])), _mm512_set1_epi32(127));
+            _mm_storeu_si128((__m128i *) (y[i].qs + 16 * j), _mm512_cvtepi32_epi8(q));
+            y[i].bsums[j] = (int16_t) _mm512_reduce_add_epi32(q);
+        }
+        y[i].d = 1 / iscale;
+    }
+#else
+    quantize_row_q8_K_ref(x, vy, k);
+#endif
 }
 
 //===================================== Dot products =================================

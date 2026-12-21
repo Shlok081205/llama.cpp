@@ -1229,7 +1229,9 @@ static char * ggml_mosaic_il_pre(void * wdata, size_t row_size, int64_t nrows) {
 static int64_t ggml_mosaic_chunk_rows(enum ggml_type type, int64_t n) {
     const size_t  stride = (ggml_mosaic_il_size(type, n) + 63) & ~(size_t) 63;
     const int64_t r      = (int64_t) (GGML_MOSAIC_IL_L2 / stride);
-    return MAX(16, MIN(r, 128)) & ~(int64_t) 15;
+    // the V128 GEMM takes 2 groups of 16 rows at a time
+    const int64_t m      = ggml_mosaic_vq_group_size(type, n) > 0 ? 31 : 15;
+    return MAX(m + 1, MIN(r, 128)) & ~m;
 }
 
 static void ggml_compute_forward_mul_mat_one_chunk(
@@ -1278,6 +1280,60 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 2/3-bit codes again for each (row, column) pair. Exact same integer sums as vec_dot.
     // (off for use_ref: the reference backend of test-backend-ops then checks these paths against per-pair vec_dot)
     const size_t mosaic_dec = params->use_ref ? 0 : ggml_mosaic_decoded_size(type, ne00);
+    const size_t mosaic_vq  = mosaic_dec > 0 ? ggml_mosaic_vq_group_size(type, ne00) : 0;
+    if (mosaic_vq > 0 && ir1_end - ir1_start > 1 && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
+        // Q2/Q3_V128 (AVX-512 VNNI): weight rows decoded 16 per group; a kernel call does 2 groups x 8 (or 4) src1 rows
+        // over kseg blocks, so the weights of 2 groups x kseg blocks (17 KB) stay in L1 for all src1 rows of the chunk
+        const size_t  cb   = ggml_mosaic_il_col_bytes(type, ne00);
+        const char  * pre  = ggml_mosaic_il_pre(params->wdata, row_size, ne11 * ne12);
+        const int64_t mr   = ggml_mosaic_chunk_rows(type, ne00);
+        const int64_t nbk  = ne00 / QK_MOSAIC_Q2_V128;
+        const int64_t kseg = 4;
+        const int64_t ncp  = (ir1_end - ir1_start + 7) & ~(int64_t) 7;   // src1 rows, padded for the tiles
+        char * buf_raw = (char *) malloc(mosaic_vq * (size_t) (mr / 16) + (size_t) ncp * 32 * sizeof(float) + 128);
+        if (buf_raw != NULL) {
+            char  * buf = (char *) (((uintptr_t) buf_raw + 63) & ~(uintptr_t) 63);
+            float * acc = (float *) (buf + mosaic_vq * (size_t) (mr / 16));   // src1 row c: 32 floats at acc + 32 * (c - ir1_start)
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += mr) {
+                const int64_t nr = MIN(mr, ir0_end - iir0);
+                const int64_t ng = (nr + 15) / 16;
+                for (int64_t g = 0; g < ng; ++g) {
+                    ggml_mosaic_vq_decode_group(type, ne00, (const char *) src0->data + (iir0 + 16 * g) * nb01, nb01, MIN(16, nr - 16 * g), buf + g * mosaic_vq);
+                }
+                for (int64_t g = 0; g < ng; g += 2) {
+                    const char * g0 = buf + g * mosaic_vq;
+                    const char * g1 = buf + MIN(g + 1, ng - 1) * mosaic_vq;
+                    memset(acc, 0, (size_t) ncp * 32 * sizeof(float));
+                    for (int64_t b0 = 0; b0 < nbk; b0 += kseg) {
+                        const int64_t b1 = MIN(b0 + kseg, nbk);
+                        int64_t ir1 = ir1_start;
+                        for (; ir1 + 8 <= ir1_end; ir1 += 8) {
+                            ggml_mosaic_vq_gemm_2x8(b0, b1, g0, g1, (const char *) wdata + ir1 * row_size, row_size, pre + ir1 * cb, cb, acc + 32 * (ir1 - ir1_start));
+                        }
+                        for (; ir1 < ir1_end; ir1 += 4) {
+                            const int64_t nc = MIN(4, ir1_end - ir1);
+                            const void * cols[4];
+                            const void * pcs[4];
+                            for (int64_t j = 0; j < 4; ++j) {
+                                const int64_t c = ir1 + MIN(j, nc - 1);   // a short tile repeats its last src1 row
+                                cols[j] = (const char *) wdata + c * row_size;
+                                pcs[j]  = pre + c * cb;
+                            }
+                            ggml_mosaic_vq_gemm_2x4(b0, b1, g0, g1, cols, pcs, acc + 32 * (ir1 - ir1_start));
+                        }
+                    }
+                    const int64_t nrg = MIN(32, nr - 16 * g);
+                    for (int64_t c = ir1_start; c < ir1_end; ++c) {
+                        const int64_t i12 = c / ne11;
+                        const int64_t i11 = c - i12 * ne11;
+                        memcpy((char *) dst->data + i11 * nb1 + i12 * nb2 + (iir0 + 16 * g) * sizeof(float), acc + 32 * (c - ir1_start), (size_t) nrg * sizeof(float));
+                    }
+                }
+            }
+            free(buf_raw);
+            return;
+        }
+    }
     if (mosaic_dec > 0 && ir1_end - ir1_start > 1 && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
         // AVX-512 / AVX2: interleaved rows x src1 rows prepared once per matmul (see ggml_compute_forward_mul_mat)
         const size_t  stride = (ggml_mosaic_il_size(type, ne00) + 63) & ~(size_t) 63;
@@ -1617,7 +1673,7 @@ UseGgmlGemm2:;
     if (!params->use_ref && ggml_mosaic_use_il(src0, src1, vec_dot_type)) {
         const int64_t mr = ggml_mosaic_chunk_rows(src0->type, ne00);
         nchunk0 = (nr0 + mr - 1) / mr;
-        nchunk1 = (nr1 + 255) / 256;
+        nchunk1 = (nr1 + 511) / 512;
     }
 
     // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.

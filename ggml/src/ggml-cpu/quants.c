@@ -1783,10 +1783,22 @@ static inline __m512i mosaic_q2v_lookup16(__m512i idx, const __m512i * T) {
     return _mm512_mask_blend_epi32(b7, lo, hi);
 }
 
+#if defined(__AVX512VNNI__)
+// VNNI: grid values + 128 (unsigned) . q, starting from -128 * sum(q) of the block (8 bsums in lanes 0..7)
+#define MOSAIC_VQ_BIAS(T) _mm512_xor_si512(T, _mm512_set1_epi8((char) 0x80))
+#define MOSAIC_VQ_DOT_INIT(yb, i) _mm512_inserti64x4(_mm512_setzero_si512(), \
+    _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *) ((yb)->bsums + 8 * ((i) & 1)))), 7)), 0)
+#define MOSAIC_VQ_DOT64(acc, w, q) _mm512_dpbusd_epi32(acc, w, _mm512_loadu_si512(q))
+#else
+#define MOSAIC_VQ_BIAS(T) (T)
+#define MOSAIC_VQ_DOT_INIT(yb, i) _mm512_setzero_si512()
+#define MOSAIC_VQ_DOT64(acc, w, q) mosaic_q1_dot64(acc, w, q)
+#endif
+
 static float mosaic_q2v_dot_avx512(int nb, const block_mosaic_q2_v128 * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
     __m512i T[16];
     for (int t = 0; t < 16; ++t) {
-        T[t] = _mm512_loadu_si512((const void *) (mosaic_q2_v128_grid + 64 * t));
+        T[t] = MOSAIC_VQ_BIAS(_mm512_loadu_si512((const void *) (mosaic_q2_v128_grid + 64 * t)));
     }
     __m512 acc = _mm512_setzero_ps();
     for (int i = 0; i < nb; ++i) {
@@ -1794,8 +1806,8 @@ static float mosaic_q2v_dot_avx512(int nb, const block_mosaic_q2_v128 * GGML_RES
         const int8_t * q = yb->qs + (i * QK_MOSAIC_Q2_V128) % QK_K;
         const __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) x[i].qs));
         const __m512i i1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (x[i].qs + 16)));
-        __m512i isum = mosaic_q1_dot64(_mm512_setzero_si512(), mosaic_q2v_lookup16(i0, T), q);
-        isum = mosaic_q1_dot64(isum, mosaic_q2v_lookup16(i1, T), q + 64);
+        __m512i isum = MOSAIC_VQ_DOT64(MOSAIC_VQ_DOT_INIT(yb, i), mosaic_q2v_lookup16(i0, T), q);
+        isum = MOSAIC_VQ_DOT64(isum, mosaic_q2v_lookup16(i1, T), q + 64);
         acc = _mm512_fmadd_ps(_mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d) * yb->d), _mm512_cvtepi32_ps(isum), acc);
     }
     return _mm512_reduce_add_ps(acc) * (1.0f / MOSAIC_Q2_V128_GRID_SCALE);
@@ -1814,8 +1826,8 @@ static inline __m512i mosaic_q3v_lookup32(__m512i ia, __m512i ib, __m512i T0, __
 }
 
 static float mosaic_q3v_dot_avx512(int nb, const block_mosaic_q3_v128 * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y) {
-    const __m512i T0 = _mm512_loadu_si512((const void *) (mosaic_q3_v128_grid +  0));   // entries  0..31
-    const __m512i T1 = _mm512_loadu_si512((const void *) (mosaic_q3_v128_grid + 64));   // entries 32..63
+    const __m512i T0 = MOSAIC_VQ_BIAS(_mm512_loadu_si512((const void *) (mosaic_q3_v128_grid +  0)));   // entries  0..31
+    const __m512i T1 = MOSAIC_VQ_BIAS(_mm512_loadu_si512((const void *) (mosaic_q3_v128_grid + 64)));   // entries 32..63
     // (_mm512_set_epi8 lists bytes from the highest down)
 #define MQ3_L(b) -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0
     const __m512i c0 = _mm512_set_epi8(MQ3_L(9), MQ3_L(6), MQ3_L(3), MQ3_L(0));
@@ -1831,8 +1843,8 @@ static float mosaic_q3v_dot_avx512(int nb, const block_mosaic_q3_v128 * GGML_RES
         const __m512i a1 = mosaic_v_idx16(_mm_loadu_si128((const __m128i *) (qs +  8)), c4);
         const __m512i a2 = mosaic_v_idx16(_mm_loadu_si128((const __m128i *) (qs + 24)), c0);
         const __m512i a3 = mosaic_v_idx16(_mm_loadu_si128((const __m128i *) (qs + 32)), c4);
-        __m512i isum = mosaic_q1_dot64(_mm512_setzero_si512(), mosaic_q3v_lookup32(a0, a1, T0, T1), q);
-        isum = mosaic_q1_dot64(isum, mosaic_q3v_lookup32(a2, a3, T0, T1), q + 64);
+        __m512i isum = MOSAIC_VQ_DOT64(MOSAIC_VQ_DOT_INIT(yb, i), mosaic_q3v_lookup32(a0, a1, T0, T1), q);
+        isum = MOSAIC_VQ_DOT64(isum, mosaic_q3v_lookup32(a2, a3, T0, T1), q + 64);
         acc = _mm512_fmadd_ps(_mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d) * yb->d), _mm512_cvtepi32_ps(isum), acc);
     }
     return _mm512_reduce_add_ps(acc) * (1.0f / MOSAIC_Q3_V128_GRID_SCALE);
@@ -2859,11 +2871,27 @@ static inline size_t mosaic_il_fbytes(enum ggml_type t, int64_t n) {
     return ((size_t) nf * sizeof(float) + 63) & ~(size_t) 63;
 }
 
+// Q2/Q3_V128 with AVX-512 VNNI use the 16-row GEMM below instead of the interleaved rows (Q1_V128 keeps them)
+#if defined(MOSAIC_AVX512) && defined(__AVX512VNNI__)
+#define MOSAIC_VQ_GEMM 1
+#endif
+static inline bool mosaic_vq_gemm_ok(enum ggml_type t) {
+#if defined(MOSAIC_VQ_GEMM)
+    return t == GGML_TYPE_MOSAIC_Q2_V128 || t == GGML_TYPE_MOSAIC_Q3_V128;
+#else
+    GGML_UNUSED(t);
+    return false;
+#endif
+}
+
 size_t ggml_mosaic_il_size(enum ggml_type type, int64_t n) {
 #if defined(__AVX2__)
     const int qk = mosaic_qk(type);
     if (qk == 0 || n % QK_K != 0) {
         return 0;
+    }
+    if (mosaic_vq_gemm_ok(type)) {
+        return ggml_mosaic_vq_group_size(type, n) / 16;
     }
     return mosaic_il_fbytes(type, n) + (type == GGML_TYPE_MOSAIC_Q3_A128 || mosaic_is_vq(type) ? 1 : 2) * (size_t) n;
 #else
@@ -2877,6 +2905,9 @@ size_t ggml_mosaic_il_size(enum ggml_type type, int64_t n) {
 size_t ggml_mosaic_il_col_bytes(enum ggml_type type, int64_t n) {
     if (ggml_mosaic_il_size(type, n) == 0) {
         return 0;
+    }
+    if (mosaic_vq_gemm_ok(type)) {
+        return ((size_t) (n / QK_MOSAIC_Q2_V128) * 8 + 63) & ~(size_t) 63;
     }
     return (((size_t) n + 63) & ~(size_t) 63) + (((size_t) (n / mosaic_qk(type)) * sizeof(float) + 63) & ~(size_t) 63);
 }
@@ -2991,6 +3022,16 @@ static void mosaic_il_permute_q8k(enum ggml_type type, int64_t n, const void * G
 void ggml_mosaic_il_prep_col(enum ggml_type type, int64_t n, const void * GGML_RESTRICT vy, void * GGML_RESTRICT out) {
     const block_q8_K * y = (const block_q8_K *) vy;
     const int qk = mosaic_qk(type);
+    if (mosaic_vq_gemm_ok(type)) {
+        // per weight block: -128 * sum(q) (undoes the +128 bias of the weights), then dy
+        int32_t * o = (int32_t *) out;
+        for (int64_t i = 0; i < n / qk; ++i) {
+            const block_q8_K * yb = &y[(i * qk) / QK_K];
+            o[2 * i] = -128 * mosaic_q8k_sum(yb, (int) ((i * qk) % QK_K), qk);
+            memcpy(&o[2 * i + 1], &yb->d, sizeof(float));
+        }
+        return;
+    }
     float * ys = (float *) ((char *) out + (((size_t) n + 63) & ~(size_t) 63));
     mosaic_il_permute_q8k(type, n, vy, (int8_t *) out);
     for (int64_t i = 0; i < n / qk; ++i) {
@@ -3356,3 +3397,203 @@ void ggml_mosaic_il_dot_2x4(enum ggml_type type, int64_t n, int64_t s0, int64_t 
     GGML_ABORT("ggml_mosaic_il_dot_2x4 needs AVX2");
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------
+// Q2/Q3_V128 GEMM for prompt-sized batches (AVX-512 VNNI). A group holds 16 weight rows decoded to int8 + 128
+// (unsigned, for VPDPBUSD). Per 128-value block: 32 vectors, vector k = dword k of the 16 rows (lane = row), then
+// 16 floats d * inv_scale. The src1 side broadcasts 4 int8 quants of one row to all lanes, so one VPDPBUSD does
+// 4 MACs for 16 rows, and one convert + FMA per 32 VPDPBUSD applies the block scales. The accumulator starts at
+// -128 * sum(q) of the block (from ggml_mosaic_il_prep_col), so the int32 sums equal those of vec_dot.
+// ---------------------------------------------------------------------------------------------
+#define MOSAIC_VQ_BLK (32 * 64 + 64)
+
+size_t ggml_mosaic_vq_group_size(enum ggml_type type, int64_t n) {
+    if (!mosaic_vq_gemm_ok(type) || n % QK_K != 0) {
+        return 0;
+    }
+    return (size_t) (n / QK_MOSAIC_Q2_V128) * MOSAIC_VQ_BLK;
+}
+
+#if defined(MOSAIC_VQ_GEMM)
+// 16x16 dword transpose: out[c] lane r = in[r] lane c
+static inline void mosaic_tr16(const __m512i * in, __m512i * out) {
+    __m512i t[16], u[16];
+    for (int i = 0; i < 8; ++i) {
+        t[2 * i]     = _mm512_unpacklo_epi32(in[2 * i], in[2 * i + 1]);
+        t[2 * i + 1] = _mm512_unpackhi_epi32(in[2 * i], in[2 * i + 1]);
+    }
+    // u[4i + c]: rows 4i..4i+3 of column 4k + c in 128-bit lane k
+    for (int i = 0; i < 4; ++i) {
+        u[4 * i + 0] = _mm512_unpacklo_epi64(t[4 * i + 0], t[4 * i + 2]);
+        u[4 * i + 1] = _mm512_unpackhi_epi64(t[4 * i + 0], t[4 * i + 2]);
+        u[4 * i + 2] = _mm512_unpacklo_epi64(t[4 * i + 1], t[4 * i + 3]);
+        u[4 * i + 3] = _mm512_unpackhi_epi64(t[4 * i + 1], t[4 * i + 3]);
+    }
+    for (int c = 0; c < 4; ++c) {
+        const __m512i x = _mm512_shuffle_i32x4(u[c], u[4 + c], 0x88), y = _mm512_shuffle_i32x4(u[c], u[4 + c], 0xdd);
+        const __m512i z = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0x88), w = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0xdd);
+        out[c]      = _mm512_shuffle_i32x4(x, z, 0x88);
+        out[4 + c]  = _mm512_shuffle_i32x4(y, w, 0x88);
+        out[8 + c]  = _mm512_shuffle_i32x4(x, z, 0xdd);
+        out[12 + c] = _mm512_shuffle_i32x4(y, w, 0xdd);
+    }
+}
+
+void ggml_mosaic_vq_decode_group(enum ggml_type type, int64_t n, const void * GGML_RESTRICT vx, size_t nb01, int64_t nrows, void * GGML_RESTRICT out) {
+    const int64_t nb = n / QK_MOSAIC_Q2_V128;
+    const size_t  bb = mosaic_block_bytes(type);
+    const __m512i bias = _mm512_set1_epi8((char) 0x80);
+    __m512i T[16];
+    if (type == GGML_TYPE_MOSAIC_Q2_V128) {
+        for (int t = 0; t < 16; ++t) {
+            T[t] = _mm512_xor_si512(_mm512_loadu_si512((const void *) (mosaic_q2_v128_grid + 64 * t)), bias);
+        }
+    } else {
+        T[0] = _mm512_xor_si512(_mm512_loadu_si512((const void *) (mosaic_q3_v128_grid +  0)), bias);
+        T[1] = _mm512_xor_si512(_mm512_loadu_si512((const void *) (mosaic_q3_v128_grid + 64)), bias);
+    }
+#define MQ3_L(b) -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0, -1,(b)+2,(b)+1,(b)+0
+    const __m512i c0 = _mm512_set_epi8(MQ3_L(9), MQ3_L(6), MQ3_L(3), MQ3_L(0));
+    const __m512i c4 = _mm512_set_epi8(MQ3_L(13), MQ3_L(10), MQ3_L(7), MQ3_L(4));
+#undef MQ3_L
+    const float inv = mosaic_vq_inv_scale(type);
+    __m512i rows[16], cols[16];
+    for (int64_t i = 0; i < nb; ++i) {
+        uint8_t * o = (uint8_t *) out + i * MOSAIC_VQ_BLK;
+        float * dw = (float *) (o + 32 * 64);
+        for (int h = 0; h < 2; ++h) {   // dwords 16h .. 16h + 15 of the block
+            for (int r = 0; r < 16; ++r) {
+                if (r >= nrows) {
+                    rows[r] = bias;   // zero weights
+                    continue;
+                }
+                const uint8_t * qs = (const uint8_t *) vx + r * nb01 + i * bb + sizeof(ggml_fp16_t);
+                if (type == GGML_TYPE_MOSAIC_Q2_V128) {
+                    rows[r] = mosaic_q2v_lookup16(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (qs + 16 * h))), T);
+                } else {
+                    const __m512i a0 = mosaic_v_idx16(_mm_loadu_si128((const __m128i *) (qs + 24 * h)), c0);
+                    const __m512i a1 = mosaic_v_idx16(_mm_loadu_si128((const __m128i *) (qs + 24 * h + 8)), c4);
+                    rows[r] = mosaic_q3v_lookup32(a0, a1, T[0], T[1]);
+                }
+            }
+            mosaic_tr16(rows, cols);
+            for (int k = 0; k < 16; ++k) {
+                _mm512_store_si512((__m512i *) (o + (16 * h + k) * 64), cols[k]);
+            }
+        }
+        for (int r = 0; r < 16; ++r) {
+            ggml_fp16_t dh = 0;
+            if (r < nrows) {
+                memcpy(&dh, (const uint8_t *) vx + r * nb01 + i * bb, sizeof(dh));
+            }
+            dw[r] = GGML_CPU_FP16_TO_FP32(dh) * inv;
+        }
+    }
+}
+
+// 4 bytes at p to all lanes, as a load (not via a general register)
+#define MOSAIC_VQ_BCAST(p) _mm512_broadcastd_epi32(_mm_loadu_si32(p))
+#define MOSAIC_VQ_SCALE(f, D, Y, s) f = _mm512_fmadd_ps(_mm512_mul_ps(D, Y), _mm512_cvtepi32_ps(s), f)
+
+// 2 groups (32 weight rows) x 4 src1 rows (Q8_K + ggml_mosaic_il_prep_col data) over blocks [b0, b1): out[32 * j + r] +=
+void ggml_mosaic_vq_gemm_2x4(int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                             const void * const * vys, const void * const * pre, float * GGML_RESTRICT out) {
+    const block_q8_K * y0 = (const block_q8_K *) vys[0];
+    const block_q8_K * y1 = (const block_q8_K *) vys[1];
+    const block_q8_K * y2 = (const block_q8_K *) vys[2];
+    const block_q8_K * y3 = (const block_q8_K *) vys[3];
+    const int32_t * p0 = (const int32_t *) pre[0];
+    const int32_t * p1 = (const int32_t *) pre[1];
+    const int32_t * p2 = (const int32_t *) pre[2];
+    const int32_t * p3 = (const int32_t *) pre[3];
+    __m512 f00 = _mm512_loadu_ps(out +  0), f10 = _mm512_loadu_ps(out + 16);
+    __m512 f01 = _mm512_loadu_ps(out + 32), f11 = _mm512_loadu_ps(out + 48);
+    __m512 f02 = _mm512_loadu_ps(out + 64), f12 = _mm512_loadu_ps(out + 80);
+    __m512 f03 = _mm512_loadu_ps(out + 96), f13 = _mm512_loadu_ps(out + 112);
+    for (int64_t i = b0; i < b1; ++i) {
+        const uint8_t * w0 = (const uint8_t *) g0 + i * MOSAIC_VQ_BLK;
+        const uint8_t * w1 = (const uint8_t *) g1 + i * MOSAIC_VQ_BLK;
+        const int64_t e = (i & 1) * QK_MOSAIC_Q2_V128;
+        const int32_t * q0 = (const int32_t *) (y0[i >> 1].qs + e);
+        const int32_t * q1 = (const int32_t *) (y1[i >> 1].qs + e);
+        const int32_t * q2 = (const int32_t *) (y2[i >> 1].qs + e);
+        const int32_t * q3 = (const int32_t *) (y3[i >> 1].qs + e);
+        __m512i s00 = _mm512_set1_epi32(p0[2 * i]), s01 = _mm512_set1_epi32(p1[2 * i]);
+        __m512i s02 = _mm512_set1_epi32(p2[2 * i]), s03 = _mm512_set1_epi32(p3[2 * i]);
+        __m512i s10 = s00, s11 = s01, s12 = s02, s13 = s03;
+        for (int k = 0; k < 32; ++k) {
+            const __m512i W0 = _mm512_load_si512((const __m512i *) (w0 + 64 * k));
+            const __m512i W1 = _mm512_load_si512((const __m512i *) (w1 + 64 * k));
+            __m512i Q;
+            Q = MOSAIC_VQ_BCAST(q0 + k); s00 = _mm512_dpbusd_epi32(s00, W0, Q); s10 = _mm512_dpbusd_epi32(s10, W1, Q);
+            Q = MOSAIC_VQ_BCAST(q1 + k); s01 = _mm512_dpbusd_epi32(s01, W0, Q); s11 = _mm512_dpbusd_epi32(s11, W1, Q);
+            Q = MOSAIC_VQ_BCAST(q2 + k); s02 = _mm512_dpbusd_epi32(s02, W0, Q); s12 = _mm512_dpbusd_epi32(s12, W1, Q);
+            Q = MOSAIC_VQ_BCAST(q3 + k); s03 = _mm512_dpbusd_epi32(s03, W0, Q); s13 = _mm512_dpbusd_epi32(s13, W1, Q);
+        }
+        const __m512 D0 = _mm512_load_ps((const float *) (w0 + 32 * 64));
+        const __m512 D1 = _mm512_load_ps((const float *) (w1 + 32 * 64));
+        __m512 Y;
+        Y = _mm512_set1_ps(((const float *) p0)[2 * i + 1]); MOSAIC_VQ_SCALE(f00, D0, Y, s00); MOSAIC_VQ_SCALE(f10, D1, Y, s10);
+        Y = _mm512_set1_ps(((const float *) p1)[2 * i + 1]); MOSAIC_VQ_SCALE(f01, D0, Y, s01); MOSAIC_VQ_SCALE(f11, D1, Y, s11);
+        Y = _mm512_set1_ps(((const float *) p2)[2 * i + 1]); MOSAIC_VQ_SCALE(f02, D0, Y, s02); MOSAIC_VQ_SCALE(f12, D1, Y, s12);
+        Y = _mm512_set1_ps(((const float *) p3)[2 * i + 1]); MOSAIC_VQ_SCALE(f03, D0, Y, s03); MOSAIC_VQ_SCALE(f13, D1, Y, s13);
+    }
+    _mm512_storeu_ps(out +  0, f00); _mm512_storeu_ps(out + 16, f10);
+    _mm512_storeu_ps(out + 32, f01); _mm512_storeu_ps(out + 48, f11);
+    _mm512_storeu_ps(out + 64, f02); _mm512_storeu_ps(out + 80, f12);
+    _mm512_storeu_ps(out + 96, f03); _mm512_storeu_ps(out + 112, f13);
+}
+
+// 2 groups x 8 src1 rows at a fixed stride (Q8_K rows ys bytes apart, prepared rows ps bytes apart): out[32 * j + r] +=
+// 16 int32 accumulators hide the VPDPBUSD latency; the float sums stay in out (one load + store per block)
+#define MQ8_Q(j)  ((const int32_t *) (yb + (j) * ys))
+#define MQ8_P(j)  ((const int32_t *) (pb + (j) * ps))
+#define MQ8_DOT(j) Q = MOSAIC_VQ_BCAST(MQ8_Q(j) + k); s0##j = _mm512_dpbusd_epi32(s0##j, W0, Q); s1##j = _mm512_dpbusd_epi32(s1##j, W1, Q)
+#define MQ8_INIT(j) __m512i s0##j = _mm512_set1_epi32(MQ8_P(j)[2 * i]), s1##j = s0##j
+#define MQ8_OUT(j) do { \
+        const __m512 Y = _mm512_set1_ps(((const float *) MQ8_P(j))[2 * i + 1]); \
+        float * o = out + 32 * (j); \
+        _mm512_storeu_ps(o,      _mm512_fmadd_ps(_mm512_mul_ps(D0, Y), _mm512_cvtepi32_ps(s0##j), _mm512_loadu_ps(o))); \
+        _mm512_storeu_ps(o + 16, _mm512_fmadd_ps(_mm512_mul_ps(D1, Y), _mm512_cvtepi32_ps(s1##j), _mm512_loadu_ps(o + 16))); \
+    } while (0)
+
+void ggml_mosaic_vq_gemm_2x8(int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                             const void * vy, size_t ys, const void * pre, size_t ps, float * GGML_RESTRICT out) {
+    for (int64_t i = b0; i < b1; ++i) {
+        const uint8_t * w0 = (const uint8_t *) g0 + i * MOSAIC_VQ_BLK;
+        const uint8_t * w1 = (const uint8_t *) g1 + i * MOSAIC_VQ_BLK;
+        const char * yb = (const char *) (((const block_q8_K *) vy)[i >> 1].qs + (i & 1) * QK_MOSAIC_Q2_V128);
+        const char * pb = (const char *) pre;
+        MQ8_INIT(0); MQ8_INIT(1); MQ8_INIT(2); MQ8_INIT(3); MQ8_INIT(4); MQ8_INIT(5); MQ8_INIT(6); MQ8_INIT(7);
+        for (int k = 0; k < 32; ++k) {
+            const __m512i W0 = _mm512_load_si512((const __m512i *) (w0 + 64 * k));
+            const __m512i W1 = _mm512_load_si512((const __m512i *) (w1 + 64 * k));
+            __m512i Q;
+            MQ8_DOT(0); MQ8_DOT(1); MQ8_DOT(2); MQ8_DOT(3); MQ8_DOT(4); MQ8_DOT(5); MQ8_DOT(6); MQ8_DOT(7);
+        }
+        const __m512 D0 = _mm512_load_ps((const float *) (w0 + 32 * 64));
+        const __m512 D1 = _mm512_load_ps((const float *) (w1 + 32 * 64));
+        MQ8_OUT(0); MQ8_OUT(1); MQ8_OUT(2); MQ8_OUT(3); MQ8_OUT(4); MQ8_OUT(5); MQ8_OUT(6); MQ8_OUT(7);
+    }
+}
+#undef MQ8_Q
+#undef MQ8_P
+#undef MQ8_DOT
+#undef MQ8_INIT
+#undef MQ8_OUT
+#else
+void ggml_mosaic_vq_decode_group(enum ggml_type type, int64_t n, const void * GGML_RESTRICT vx, size_t nb01, int64_t nrows, void * GGML_RESTRICT out) {
+    GGML_UNUSED(type); GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(nb01); GGML_UNUSED(nrows); GGML_UNUSED(out);
+    GGML_ABORT("ggml_mosaic_vq_decode_group needs AVX-512 VNNI");
+}
+void ggml_mosaic_vq_gemm_2x4(int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                             const void * const * vys, const void * const * pre, float * GGML_RESTRICT out) {
+    GGML_UNUSED(b0); GGML_UNUSED(b1); GGML_UNUSED(g0); GGML_UNUSED(g1); GGML_UNUSED(vys); GGML_UNUSED(pre); GGML_UNUSED(out);
+    GGML_ABORT("ggml_mosaic_vq_gemm_2x4 needs AVX-512 VNNI");
+}
+void ggml_mosaic_vq_gemm_2x8(int64_t b0, int64_t b1, const void * GGML_RESTRICT g0, const void * GGML_RESTRICT g1,
+                             const void * vy, size_t ys, const void * pre, size_t ps, float * GGML_RESTRICT out) {
+    GGML_UNUSED(b0); GGML_UNUSED(b1); GGML_UNUSED(g0); GGML_UNUSED(g1); GGML_UNUSED(vy); GGML_UNUSED(ys); GGML_UNUSED(pre); GGML_UNUSED(ps); GGML_UNUSED(out);
+    GGML_ABORT("ggml_mosaic_vq_gemm_2x8 needs AVX-512 VNNI");
+}
+#endif // MOSAIC_VQ_GEMM

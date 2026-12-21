@@ -5009,7 +5009,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_Q4_K) {
-        if (ggml_cpu_has_avx2()) {
+        // with AVX-512 VNNI the tiled path (plain Q4_K weights) is faster for prompt batches
+        if (ggml_cpu_has_avx2() && !ggml_cpu_has_avx512_vnni()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q4_K_8x8_q8_K;
             }
